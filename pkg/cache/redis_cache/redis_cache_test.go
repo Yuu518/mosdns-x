@@ -20,19 +20,22 @@
 package redis_cache
 
 import (
+	"encoding/binary"
 	"reflect"
 	"testing"
 	"time"
 )
 
 func Test_RedisValue(t *testing.T) {
+	now := time.Now()
 	tests := []struct {
 		name           string
 		storedTime     time.Time
 		expirationTime time.Time
 		m              []byte
 	}{
-		{"test", time.Now(), time.Now().Add(time.Second), make([]byte, 1024)},
+		{"test", now, now.Add(time.Second), make([]byte, 1024)},
+		{"fractional seconds", time.Unix(1700000000, 900000001), time.Unix(1700000010, 900000001), []byte("response")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -43,15 +46,28 @@ func Test_RedisValue(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if storedTime.Unix() != tt.storedTime.Unix() {
+			if !storedTime.Equal(tt.storedTime) {
 				t.Fatalf("storedTime: want %v, got %v", tt.storedTime, storedTime)
 			}
-			if expirationTime.Unix() != tt.expirationTime.Unix() {
+			if !expirationTime.Equal(tt.expirationTime) {
 				t.Fatalf("expirationTime: want %v, got %v", tt.expirationTime, expirationTime)
 			}
 			if !reflect.DeepEqual(m, tt.m) {
 				t.Fatalf("m: want %v, got %v", tt.m, m)
 			}
 		})
+	}
+}
+
+func TestLegacyRedisValue(t *testing.T) {
+	b := make([]byte, 16)
+	binary.BigEndian.PutUint64(b[:8], 1700000000)
+	binary.BigEndian.PutUint64(b[8:], 1700000010)
+	stored, expires, msg, err := unpackRedisValue(append(b, "response"...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stored.Equal(time.Unix(1700000000, 0)) || !expires.Equal(time.Unix(1700000010, 0)) || string(msg) != "response" {
+		t.Fatalf("unexpected legacy value: %v, %v, %q", stored, expires, msg)
 	}
 }

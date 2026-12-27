@@ -267,22 +267,6 @@ func (u *Upstream) handleConnClosed(conn net.Conn, _ error) {
 	}
 }
 
-func (u *Upstream) removePendingAndNotify(id uint16, msg *dns.Msg) {
-	u.pendingMu.Lock()
-	entry, ok := u.pending[id]
-	if !ok {
-		u.pendingMu.Unlock()
-		return
-	}
-	delete(u.pending, id)
-	u.pendingMu.Unlock()
-
-	select {
-	case entry.ch <- msg:
-	default:
-	}
-}
-
 func (u *Upstream) claimID(q *dns.Msg, conn net.Conn) (uint16, chan *dns.Msg, error) {
 	entry := &pendingEntry{
 		ch:       make(chan *dns.Msg, 2),
@@ -331,8 +315,15 @@ func (u *Upstream) deliver(msg *dns.Msg) {
 	}
 }
 
-func (u *Upstream) unclaimID(id uint16) {
-	u.removePendingAndNotify(id, nil)
+func (u *Upstream) unclaimID(id uint16, ch <-chan *dns.Msg) {
+	u.pendingMu.Lock()
+	if entry := u.pending[id]; entry == nil || entry.ch != ch {
+		u.pendingMu.Unlock()
+		return
+	}
+	delete(u.pending, id)
+	u.pendingMu.Unlock()
+
 	select {
 	case u.wakeup <- struct{}{}:
 	default:
@@ -360,7 +351,6 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, e
 	if err != nil {
 		return nil, err
 	}
-	defer u.unclaimID(id)
 
 	u.writeMu.Lock()
 	var dlSet bool
@@ -377,6 +367,7 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, e
 	u.writeMu.Unlock()
 
 	if err != nil {
+		u.unclaimID(id, respCh)
 		u.mu.Lock()
 		if u.conn == conn {
 			u.conn = nil
@@ -406,6 +397,7 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, e
 		resp.Id = origID
 		return resp, nil
 	case <-ctx.Done():
+		u.unclaimID(id, respCh)
 		return nil, ctx.Err()
 	}
 }

@@ -178,9 +178,19 @@ func (t *Transport) Close() error {
 	return nil
 }
 
-func (t *Transport) exchangeWithPipelineConn(ctx context.Context, m *dns.Msg) (*dns.Msg, error) {
+func canRetry(m *dns.Msg, reused bool, attempt int) bool {
 	const maxRetry = 3
+	if !reused || attempt > maxRetry || m.Response || m.Opcode != dns.OpcodeQuery || len(m.Question) != 1 {
+		return false
+	}
+	switch m.Question[0].Qtype {
+	case dns.TypeAXFR, dns.TypeIXFR, dns.TypeTKEY:
+		return false
+	}
+	return true
+}
 
+func (t *Transport) exchangeWithPipelineConn(ctx context.Context, m *dns.Msg) (*dns.Msg, error) {
 	attempt := 0
 	var latestErr error
 	for {
@@ -202,7 +212,7 @@ func (t *Transport) exchangeWithPipelineConn(ctx context.Context, m *dns.Msg) (*
 		wg.Done()
 
 		if err != nil {
-			if !isNewConn && attempt <= maxRetry {
+			if canRetry(m, !isNewConn, attempt) {
 				latestErr = err
 				continue
 			}
@@ -246,8 +256,6 @@ func (t *Transport) exchangeWithoutConnReuse(ctx context.Context, m *dns.Msg) (*
 }
 
 func (t *Transport) exchangeWithReusableConn(ctx context.Context, m *dns.Msg) (*dns.Msg, error) {
-	const maxRetry = 3
-
 	attempt := 0
 	var latestErr error
 	for {
@@ -260,7 +268,7 @@ func (t *Transport) exchangeWithReusableConn(ctx context.Context, m *dns.Msg) (*
 			t.opts.Logger.Debug("retrying reusable connection", zap.NamedError("previous_err", latestErr), zap.Int("attempt", attempt))
 		}
 
-		conn, isNewConn, err := t.getReusableConn()
+		conn, reused, err := t.getReusableConn()
 		if err != nil {
 			return nil, err
 		}
@@ -268,7 +276,7 @@ func (t *Transport) exchangeWithReusableConn(ctx context.Context, m *dns.Msg) (*
 		r, err := conn.exchangeConnReuse(ctx, m)
 		t.releaseReusableConn(conn, err)
 		if err != nil {
-			if !isNewConn && attempt <= maxRetry {
+			if canRetry(m, reused, attempt) {
 				latestErr = err
 				continue
 			}
@@ -477,7 +485,12 @@ func (dc *dnsConn) exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 	case r := <-resChan:
 		return r, nil
 	case <-dc.closeNotify:
-		return nil, dc.closeErr
+		select {
+		case r := <-resChan:
+			return r, nil
+		default:
+			return nil, dc.closeErr
+		}
 	}
 }
 

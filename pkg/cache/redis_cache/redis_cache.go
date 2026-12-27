@@ -35,6 +35,8 @@ import (
 	"github.com/pmkol/mosdns-x/pkg/utils"
 )
 
+const redisNanoTTLFlag uint64 = 1 << 63
+
 var nopLogger = zap.NewNop()
 
 type RedisCacheOpts struct {
@@ -218,8 +220,8 @@ func (r *RedisCache) Len() int {
 func packRedisData(storedTime, expirationTime time.Time, v []byte) *pool.Buffer {
 	buf := pool.GetBuf(8 + 8 + len(v))
 	b := buf.Bytes()
-	binary.BigEndian.PutUint64(b[:8], uint64(storedTime.Unix()))
-	binary.BigEndian.PutUint64(b[8:16], uint64(expirationTime.Unix()))
+	binary.BigEndian.PutUint64(b[:8], redisNanoTTLFlag|uint64(storedTime.UnixNano()))
+	binary.BigEndian.PutUint64(b[8:16], uint64(expirationTime.Sub(storedTime)))
 	copy(b[16:], v)
 	return buf
 }
@@ -228,7 +230,14 @@ func unpackRedisValue(b []byte) (storedTime, expirationTime time.Time, v []byte,
 	if len(b) < 16 {
 		return time.Time{}, time.Time{}, nil, errors.New("b is too short")
 	}
-	storedTime = time.Unix(int64(binary.BigEndian.Uint64(b[:8])), 0)
-	expirationTime = time.Unix(int64(binary.BigEndian.Uint64(b[8:16])), 0)
+	stored := binary.BigEndian.Uint64(b[:8])
+	expiration := binary.BigEndian.Uint64(b[8:16])
+	if stored&redisNanoTTLFlag != 0 {
+		storedTime = time.Unix(0, int64(stored&^redisNanoTTLFlag))
+		expirationTime = storedTime.Add(time.Duration(expiration))
+	} else {
+		storedTime = time.Unix(int64(stored), 0)
+		expirationTime = time.Unix(int64(expiration), 0)
+	}
 	return storedTime, expirationTime, b[16:], nil
 }

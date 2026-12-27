@@ -15,6 +15,7 @@ import (
 
 	"github.com/pmkol/mosdns-x/pkg/concurrent_lru"
 	"github.com/pmkol/mosdns-x/pkg/dnsutils"
+	"github.com/pmkol/mosdns-x/pkg/pool"
 	D "github.com/pmkol/mosdns-x/pkg/upstream/dialer"
 	"github.com/pmkol/mosdns-x/pkg/upstream/transport"
 )
@@ -104,9 +105,11 @@ func (e *netExchanger) exchangeUDP(ctx context.Context, addr netip.Addr, q *dns.
 	if _, err := dnsutils.WriteMsgToUDP(c, q); err != nil {
 		return nil, err
 	}
-	buf := make([]byte, dns.MaxMsgSize)
+	buf := pool.GetBuf(dns.MaxMsgSize)
+	defer buf.Release()
+	b := buf.Bytes()
 	for {
-		n, err := c.Read(buf)
+		n, err := c.Read(b)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -114,7 +117,7 @@ func (e *netExchanger) exchangeUDP(ctx context.Context, addr netip.Addr, q *dns.
 			return nil, err
 		}
 		r := new(dns.Msg)
-		if err := r.Unpack(buf[:n]); err != nil {
+		if err := r.Unpack(b[:n]); err != nil {
 			continue
 		}
 		if !matchResponse(q, r) {

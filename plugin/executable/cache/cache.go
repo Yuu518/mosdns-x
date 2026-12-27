@@ -212,14 +212,30 @@ func (c *cachePlugin) getMsgKey(q *dns.Msg) (string, error) {
 	return "", nil
 }
 
+func responseTTL(r *dns.Msg) (time.Duration, *dns.SOA) {
+	ttl := dnsutils.GetMinimalTTL(r)
+	if len(r.Answer) == 0 {
+		for _, rr := range r.Ns {
+			if soa, ok := rr.(*dns.SOA); ok {
+				return time.Duration(min(ttl, soa.Minttl)) * time.Second, soa
+			}
+		}
+	}
+	return time.Duration(ttl) * time.Second, nil
+}
+
 // lookupCache returns the cached response. The ttl of returned msg will be changed properly.
 // Remember, caller must change the msg id.
 func (c *cachePlugin) lookupCache(msgKey string) (r *dns.Msg, lazyHit bool, err error) {
 	// lookup in cache
-	v, storedTime, _ := c.backend.Get(msgKey)
+	v, storedTime, expirationTime := c.backend.Get(msgKey)
 
 	// cache hit
 	if v != nil {
+		now := time.Now()
+		if !now.Before(expirationTime) {
+			return nil, false, nil
+		}
 		if c.args.CompressResp {
 			decodeLen, err := snappy.DecodedLen(v)
 			if err != nil {
@@ -240,16 +256,18 @@ func (c *cachePlugin) lookupCache(msgKey string) (r *dns.Msg, lazyHit bool, err 
 			return nil, false, fmt.Errorf("failed to unpack cached data, %w", err)
 		}
 
-		var msgTTL time.Duration
-		if len(r.Answer) == 0 {
+		msgTTL, soa := responseTTL(r)
+		if msgTTL == 0 && len(r.Answer) == 0 && len(r.Ns) == 0 && c.args.LazyCacheTTL > 0 {
 			msgTTL = defaultEmptyAnswerTTL
-		} else {
-			msgTTL = time.Duration(dnsutils.GetMinimalTTL(r)) * time.Second
 		}
 
 		// not expired
-		if storedTime.Add(msgTTL).After(time.Now()) {
-			dnsutils.SubtractTTL(r, uint32(time.Since(storedTime).Seconds()))
+		age := max(now.Sub(storedTime), 0)
+		if age < msgTTL {
+			if soa != nil {
+				soa.Hdr.Ttl = min(soa.Hdr.Ttl, soa.Minttl)
+			}
+			dnsutils.SubtractTTL(r, uint32(age/time.Second))
 			return r, false, nil
 		}
 
@@ -298,28 +316,26 @@ func (c *cachePlugin) tryStoreMsg(key string, r *dns.Msg) error {
 		return nil
 	}
 
+	ttl := time.Duration(c.args.LazyCacheTTL) * time.Second
+	if ttl <= 0 {
+		ttl, _ = responseTTL(r)
+		if ttl == 0 {
+			return nil
+		}
+	}
+
 	v, err := r.Pack()
 	if err != nil {
 		return fmt.Errorf("failed to pack response msg, %w", err)
 	}
 
-	now := time.Now()
-	var expirationTime time.Time
-	if c.args.LazyCacheTTL > 0 {
-		expirationTime = now.Add(time.Duration(c.args.LazyCacheTTL) * time.Second)
-	} else {
-		minTTL := dnsutils.GetMinimalTTL(r)
-		if minTTL == 0 {
-			return nil
-		}
-		expirationTime = now.Add(time.Duration(minTTL) * time.Second)
-	}
 	if c.args.CompressResp {
 		compressBuf := pool.GetBuf(snappy.MaxEncodedLen(len(v)))
 		v = snappy.Encode(compressBuf.Bytes(), v)
 		defer compressBuf.Release()
 	}
-	c.backend.Store(key, v, now, expirationTime)
+	now := time.Now()
+	c.backend.Store(key, v, now, now.Add(ttl))
 	return nil
 }
 
