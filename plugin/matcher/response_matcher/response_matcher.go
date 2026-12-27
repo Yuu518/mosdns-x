@@ -119,19 +119,52 @@ var _ coremain.MatcherPlugin = (*hasValidAnswer)(nil)
 
 func (e *hasValidAnswer) match(qCtx *query_context.Context) (matched bool) {
 	r := qCtx.R()
-	if r == nil {
+	if r == nil || len(r.Answer) == 0 {
 		return false
 	}
 
+	questions := qCtx.Q().Question
+	if len(questions) == 0 {
+		return false
+	}
+	if len(questions) == 1 {
+		q := questions[0]
+		h := r.Answer[0].Header()
+		matches := matchesTypeAndClass(q, h)
+		if matches && h.Name == q.Name {
+			return true
+		}
+		if len(r.Answer) == 1 {
+			return matches && dns.CanonicalName(h.Name) == dns.CanonicalName(q.Name)
+		}
+		if len(r.Answer) == 2 && q.Qtype != dns.TypeCNAME {
+			cname, ok := r.Answer[0].(*dns.CNAME)
+			if ok {
+				h = r.Answer[1].Header()
+			} else {
+				cname, ok = r.Answer[1].(*dns.CNAME)
+			}
+			if ok && matchesTypeAndClass(q, h) && cname.Hdr.Name == q.Name && cname.Target == h.Name {
+				return true
+			}
+		}
+	}
+	return matchCNAMEChain(questions, r.Answer)
+}
+
+func matchesTypeAndClass(q dns.Question, h *dns.RR_Header) bool {
+	return h.Rrtype == q.Qtype && h.Class == q.Qclass
+}
+
+func matchCNAMEChain(questions []dns.Question, answers []dns.RR) bool {
 	cnameMap := make(map[string]string)
-	for _, rr := range r.Answer {
+	for _, rr := range answers {
 		if cname, ok := rr.(*dns.CNAME); ok {
 			cnameMap[dns.CanonicalName(cname.Hdr.Name)] = dns.CanonicalName(cname.Target)
 		}
 	}
 
-	q := qCtx.Q()
-	for _, question := range q.Question {
+	for _, question := range questions {
 		validNames := make(map[string]struct{})
 		name := dns.CanonicalName(question.Name)
 		for {
@@ -145,9 +178,9 @@ func (e *hasValidAnswer) match(qCtx *query_context.Context) (matched bool) {
 			}
 			name = target
 		}
-		for _, rr := range r.Answer {
+		for _, rr := range answers {
 			h := rr.Header()
-			if h.Rrtype == question.Qtype && h.Class == question.Qclass {
+			if matchesTypeAndClass(question, h) {
 				if _, ok := validNames[dns.CanonicalName(h.Name)]; ok {
 					return true
 				}
