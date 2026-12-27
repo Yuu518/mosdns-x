@@ -1,0 +1,167 @@
+package recursor
+
+import (
+	"context"
+	"net/netip"
+	"testing"
+	"testing/synctest"
+
+	"github.com/miekg/dns"
+)
+
+type blockingExchange struct {
+	*fakeNet
+	name               string
+	started            chan context.Context
+	release            chan struct{}
+	releaseAfterCancel chan struct{}
+}
+
+func (e *blockingExchange) exchange(ctx context.Context, addr netip.Addr, q *dns.Msg, p proto) (*dns.Msg, error) {
+	if q.Question[0].Name == e.name {
+		e.started <- ctx
+		select {
+		case <-e.release:
+		case <-ctx.Done():
+			if e.releaseAfterCancel != nil {
+				<-e.releaseAfterCancel
+			}
+			return nil, ctx.Err()
+		}
+	}
+	return e.fakeNet.exchange(ctx, addr, q, p)
+}
+
+func blockingResolver(t *testing.T, name string) (*Resolver, *blockingExchange) {
+	t.Helper()
+	e := newTestEnv(t)
+	ex := &blockingExchange{fakeNet: e.net, name: name, started: make(chan context.Context, 4), release: make(chan struct{})}
+	r := e.resolver(func(o *Opts) {
+		o.exchanger = ex
+		o.DisableDNSSEC = true
+		o.DisableQNameMin = true
+	})
+	return r, ex
+}
+
+func resolveAsync(ctx context.Context, r *Resolver, name string) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Resolve(ctx, query(name, dns.TypeA, false))
+		done <- err
+	}()
+	return done
+}
+
+func TestSharedCancellation(t *testing.T) {
+	const name = "www.example.com."
+	for _, target := range []string{name, "."} {
+		t.Run(target, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, ex := blockingResolver(t, target)
+				first, cancelFirst := context.WithCancel(t.Context())
+				defer cancelFirst()
+				done := resolveAsync(first, r, name)
+				upstream := <-ex.started
+				second := name
+				if target == "." {
+					second = "other.example.com."
+				}
+				waiter := resolveAsync(t.Context(), r, second)
+				synctest.Wait()
+				cancelFirst()
+				if err := <-done; err != context.Canceled {
+					t.Fatalf("first query returned %v", err)
+				}
+				synctest.Wait()
+				if upstream.Err() != nil || len(ex.started) != 0 {
+					t.Fatal("shared exchange canceled or duplicated with a live waiter")
+				}
+				close(ex.release)
+				if err := <-waiter; err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+func TestLastWaiterCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const name = "www.example.com."
+		r, ex := blockingResolver(t, name)
+		ex.releaseAfterCancel = make(chan struct{}, 1)
+		defer close(ex.releaseAfterCancel)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := resolveAsync(ctx, r, name)
+		upstream := <-ex.started
+		other, cancelOther := context.WithCancel(t.Context())
+		waiter := resolveAsync(other, r, name)
+		synctest.Wait()
+		cancel()
+		if err := <-done; err != context.Canceled {
+			t.Fatalf("canceled query returned %v", err)
+		}
+		cancelOther()
+		if err := <-waiter; err != context.Canceled {
+			t.Fatalf("last waiter returned %v", err)
+		}
+		synctest.Wait()
+		if upstream.Err() != context.Canceled {
+			t.Fatalf("abandoned upstream context error = %v", upstream.Err())
+		}
+		next := resolveAsync(t.Context(), r, name)
+		synctest.Wait()
+		ex.releaseAfterCancel <- struct{}{}
+		synctest.Wait()
+		joined := resolveAsync(t.Context(), r, name)
+		synctest.Wait()
+		if len(ex.started) != 1 {
+			t.Fatalf("expected one replacement exchange, got %d", len(ex.started))
+		}
+		close(ex.release)
+		if err := <-next; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-joined; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestSharedResolveClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const name = "www.example.com."
+		r, ex := blockingResolver(t, ".")
+		done := resolveAsync(t.Context(), r, name)
+		upstream := <-ex.started
+		waiter := resolveAsync(t.Context(), r, name)
+		synctest.Wait()
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if upstream.Err() != context.Canceled || len(r.pending) != 0 {
+			t.Fatal("resolver closed with an active query")
+		}
+		for _, result := range []<-chan error{done, waiter, resolveAsync(t.Context(), r, name)} {
+			if err := <-result; err != errClosed {
+				t.Fatalf("query returned %v after close", err)
+			}
+		}
+	})
+}
+
+func TestCanceledBeforeResolve(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, _ := blockingResolver(t, ".")
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := <-resolveAsync(ctx, r, "www.example.com."); err != context.Canceled {
+			t.Fatalf("canceled query returned %v", err)
+		}
+		synctest.Wait()
+		if r.Stats().UpstreamQueries != 0 {
+			t.Fatal("started upstream query for a canceled request")
+		}
+	})
+}

@@ -80,6 +80,9 @@ func ExchangeParallel(ctx context.Context, qCtx *query_context.Context, upstream
 	for i := 0; i < t; i++ {
 		select {
 		case res := <-c:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if res.err != nil {
 				logger.Warn("upstream err", qCtx.InfoField(), zap.String("addr", res.from.Address()), zap.Error(res.err))
 				continue

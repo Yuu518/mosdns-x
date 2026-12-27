@@ -75,6 +75,9 @@ func (s *Selector) getWaitTimeout() time.Duration {
 
 // Exec implements handler.Executable.
 func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next executable_seq.ExecutableChainNode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	q := qCtx.Q()
 	if len(q.Question) != 1 { // skip wired query with multiple questions.
 		return executable_seq.ExecChainNode(ctx, qCtx, next)
@@ -100,13 +103,16 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next e
 	if !ok {
 		ddl = time.Now().Add(defaultSubRoutineTimout)
 	}
+	ctx, cancel := context.WithDeadline(ctx, ddl)
+	defer cancel()
 
 	shouldBlock := make(chan struct{}, 0)
 	shouldPass := make(chan struct{}, 0)
-	ctxRef, cancelRef := context.WithDeadline(context.Background(), ddl)
 	go func() {
-		defer cancelRef()
-		err := executable_seq.ExecChainNode(ctxRef, qCtxRef, next)
+		err := executable_seq.ExecChainNode(ctx, qCtxRef, next)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			s.L().Warn("reference query routine err", qCtxRef.InfoField(), zap.Error(err))
 			close(shouldPass)
@@ -124,39 +130,40 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next e
 	// start original query goroutine
 	doneChan := make(chan error, 1)
 	qCtxSub := qCtx.Copy()
-	ctxSub, cancelSub := context.WithDeadline(context.Background(), ddl)
-	defer cancelSub()
 	go func() {
-		doneChan <- executable_seq.ExecChainNode(ctxSub, qCtxSub, next)
+		doneChan <- executable_seq.ExecChainNode(ctx, qCtxSub, next)
 	}()
 
+	var err error
+	var block bool
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-shouldBlock: // Reference indicates we should block this query before the original query finished.
-		r := dnsutils.GenEmptyReply(q, dns.RcodeSuccess)
-		qCtx.SetResponse(r)
-		return nil
-	case err := <-doneChan: // The original query finished. Waiting for reference.
+		block = true
+	case err = <-doneChan: // The original query finished. Waiting for reference.
 		waitTimeoutTimer := pool.GetTimer(s.getWaitTimeout())
 		defer pool.ReleaseTimer(waitTimeoutTimer)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-shouldBlock:
-			r := dnsutils.GenEmptyReply(q, dns.RcodeSuccess)
-			qCtx.SetResponse(r)
-			return nil
+			block = true
 		case <-shouldPass:
-			*qCtx = *qCtxSub
-			return err
 		case <-waitTimeoutTimer.C:
 			// We have been waiting the reference query for too long.
 			// Something may go wrong. We accept the original reply.
-			*qCtx = *qCtxSub
-			return err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if block {
+		qCtx.SetResponse(dnsutils.GenEmptyReply(q, dns.RcodeSuccess))
+		return nil
+	}
+	*qCtx = *qCtxSub
+	return err
 }
 
 func Init(bp *coremain.BP, args interface{}) (p coremain.Plugin, err error) {

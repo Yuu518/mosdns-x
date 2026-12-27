@@ -85,6 +85,9 @@ func (r *Resolver) resolveChain(ctx context.Context, st *reqState, name string, 
 }
 
 func (r *Resolver) lookup(ctx context.Context, st *reqState, name string, qtype uint16, withECS bool) (*lookupResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	key := setKey(name, qtype)
 	if st.stack[key] {
 		return nil, errLoop
@@ -730,6 +733,9 @@ func (r *Resolver) send(ctx context.Context, st *reqState, addr netip.Addr, zone
 	useECS := sendECS && useEDNS && st.ecs != nil && !r.infra.noECS(addr)
 	fellBack := false
 	for retry := 0; ; retry++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !st.spend() {
 			return nil, errBudget
 		}
@@ -781,10 +787,11 @@ func (r *Resolver) timedExchange(ctx context.Context, addr netip.Addr, q *dns.Ms
 	defer cancel()
 	start := time.Now()
 	resp, err := r.ex.exchange(cctx, addr, q, p)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err != nil {
-		if ctx.Err() == nil {
-			r.infra.failure(addr, timeout)
-		}
+		r.infra.failure(addr, timeout)
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() || errors.Is(err, context.DeadlineExceeded) {
 			return nil, fmt.Errorf("%w: %s: %v", errTimeout, addr, err)
@@ -1234,8 +1241,8 @@ func (r *Resolver) rootNS(ctx context.Context) *rrset {
 	if r.local != nil && r.local.active() {
 		return hints
 	}
-	r.primeSF.Do("prime", func() (any, error) {
-		r.prime(ctx, hints)
+	r.resolveShared(ctx, "prime", func(shared context.Context) (*answer, error) {
+		r.prime(shared, hints)
 		return nil, nil
 	})
 	if s := r.cache.getSet(".", dns.TypeNS, trustAuthority); s != nil {

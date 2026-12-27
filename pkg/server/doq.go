@@ -104,6 +104,7 @@ func (s *Server) ServeQUIC(l *quic.EarlyListener) error {
 			defer s.trackCloser(closer, false)
 
 			timeout := time.AfterFunc(firstReadTimeout, cancelConn)
+			defer timeout.Stop()
 			for {
 				stream, err := c.AcceptStream(quicConnCtx)
 				if err != nil {
@@ -130,7 +131,18 @@ func (s *Server) ServeQUIC(l *quic.EarlyListener) error {
 					}
 
 					// handle query
-					r, err := handler.ServeDNS(quicConnCtx, req, meta)
+					ctx, cancel := context.WithCancel(stream.Context())
+					defer cancel()
+					stop := context.AfterFunc(quicConnCtx, cancel)
+					defer stop()
+					canceled := func() bool { return ctx.Err() != nil || quicConnCtx.Err() != nil }
+					if canceled() {
+						return
+					}
+					r, err := handler.ServeDNS(ctx, req, meta)
+					if canceled() {
+						return
+					}
 					if err != nil {
 						stream.CancelWrite(1)
 						s.opts.Logger.Warn("handler err", zap.Error(err))
@@ -146,6 +158,9 @@ func (s *Server) ServeQUIC(l *quic.EarlyListener) error {
 					defer buf.Release()
 
 					if _, err := dnsutils.WriteRawMsgToTCP(stream, b); err != nil {
+						if canceled() {
+							return
+						}
 						stream.CancelWrite(1)
 						s.opts.Logger.Warn("failed to write response", zap.Stringer("client", c.RemoteAddr()), zap.Error(err))
 					}

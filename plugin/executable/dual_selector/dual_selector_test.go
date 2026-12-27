@@ -26,11 +26,82 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/pmkol/mosdns-x/coremain"
 	"github.com/pmkol/mosdns-x/pkg/executable_seq"
 	"github.com/pmkol/mosdns-x/pkg/query_context"
 )
+
+type selectorQueries struct {
+	executable_seq.NodeLinker
+	started chan context.Context
+	ready   chan struct{}
+}
+
+func (n *selectorQueries) Exec(ctx context.Context, qCtx *query_context.Context, _ executable_seq.ExecutableChainNode) error {
+	n.started <- ctx
+	if qCtx.Q().Question[0].Qtype == dns.TypeAAAA {
+		select {
+		case <-n.ready:
+			qCtx.SetResponse(new(dns.Msg).SetReply(qCtx.Q()))
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestSelectorCancellation(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		originalReady bool
+		wantErr       error
+	}{
+		{"client canceled", false, context.Canceled},
+		{"reference wait expired", true, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			core, logs := observer.New(zap.WarnLevel)
+			s := NewDualSelector(coremain.NewBP("test", PluginType, zap.New(core), nil), &Args{Mode: modePreferIPv4, WaitTimeout: 10})
+			n := &selectorQueries{started: make(chan context.Context, 2), ready: make(chan struct{})}
+			qCtx := query_context.NewContext(new(dns.Msg).SetQuestion("example.", dns.TypeAAAA), nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- s.Exec(ctx, qCtx, n) }()
+			var branches []context.Context
+			for range 2 {
+				select {
+				case branch := <-n.started:
+					branches = append(branches, branch)
+				case <-ctx.Done():
+					t.Fatal("queries did not start")
+				}
+			}
+			if tt.originalReady {
+				close(n.ready)
+			} else {
+				cancel()
+			}
+			err := <-done
+			if err != tt.wantErr || (qCtx.R() != nil) != tt.originalReady {
+				t.Fatalf("unexpected result: %v, %v", err, qCtx.R())
+			}
+			for _, branch := range branches {
+				if branch.Err() != context.Canceled {
+					t.Fatal("unfinished query after selector returned")
+				}
+			}
+			if logs.Len() != 0 {
+				t.Fatalf("unexpected warnings: %v", logs.All())
+			}
+		})
+	}
+}
 
 type dummyNext struct {
 	returnA     bool

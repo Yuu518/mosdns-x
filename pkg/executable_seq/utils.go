@@ -35,6 +35,9 @@ func asyncWait(ctx context.Context, qCtx *query_context.Context, logger *zap.Log
 	for i := 0; i < total; i++ {
 		select {
 		case res := <-c:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if res.err != nil {
 				logger.Warn("sequence failed", qCtx.InfoField(), zap.Int("sequence", res.from), zap.Error(res.err))
 				continue
@@ -73,6 +76,9 @@ func LastNode(n ExecutableChainNode) ExecutableChainNode {
 func ExecChainNode(ctx context.Context, qCtx *query_context.Context, n ExecutableChainNode) error {
 	if n == nil {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// TODO: Error logging

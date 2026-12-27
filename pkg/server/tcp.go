@@ -147,6 +147,9 @@ func (s *Server) handleConnectionTcp(ctx context.Context, c *TCPConn) {
 
 func (s *Server) handleQueryTcp(ctx context.Context, c *TCPConn, req *dns.Msg) {
 	r, err := c.ServeDNS(ctx, req)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		s.opts.Logger.Warn("handler err", zap.Error(err))
 		c.Close()
@@ -161,7 +164,7 @@ func (s *Server) handleQueryTcp(ctx context.Context, c *TCPConn, req *dns.Msg) {
 	defer buf.Release()
 
 	_, err = c.WriteRawMsg(b)
-	if err != nil {
+	if err != nil && ctx.Err() == nil {
 		s.opts.Logger.Warn("failed to write response", zap.Stringer("client", c.RemoteAddr()), zap.Error(err))
 		return
 	}

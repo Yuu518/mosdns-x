@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
-	"golang.org/x/sync/singleflight"
 
 	"github.com/pmkol/mosdns-x/pkg/dnssec"
 	"github.com/pmkol/mosdns-x/pkg/dnsutils"
@@ -124,11 +124,11 @@ type Resolver struct {
 	infra   *infra
 	hints   *rootHints
 	anchors []*dns.DS
-	sf      singleflight.Group
-	primeSF singleflight.Group
 	local   *localRoot
 	auto    *autoTrust
 
+	pendingMu   sync.Mutex
+	pending     map[string]*pendingQuery
 	ctx         context.Context
 	cancel      context.CancelFunc
 	wg          sync.WaitGroup
@@ -200,6 +200,7 @@ func New(opts Opts) (*Resolver, error) {
 		infra:       newInfra(opts.now),
 		hints:       hints,
 		anchors:     anchors,
+		pending:     make(map[string]*pendingQuery),
 		ctx:         ctx,
 		cancel:      cancel,
 		probeSem:    make(chan struct{}, maxDoTProbes),
@@ -222,7 +223,9 @@ func New(opts Opts) (*Resolver, error) {
 }
 
 func (r *Resolver) Close() error {
+	r.pendingMu.Lock()
 	r.cancel()
+	r.pendingMu.Unlock()
 	r.wg.Wait()
 	return r.ex.close()
 }
@@ -378,6 +381,10 @@ func (r *Resolver) Resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 		r.errs.Add(1)
 		return nil, errClosed
 	}
+	if err := ctx.Err(); err != nil {
+		r.errs.Add(1)
+		return nil, err
+	}
 	if q.Opcode != dns.OpcodeQuery {
 		return notImpl(q, dns.RcodeNotImplemented), nil
 	}
@@ -400,6 +407,7 @@ func (r *Resolver) Resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 	ecs := dnsutils.GetMsgECS(q)
 	if ecs != nil {
 		c := *ecs
+		c.Address = slices.Clone(ecs.Address)
 		c.SourceScope = 0
 		ecs = &c
 	}
@@ -408,22 +416,82 @@ func (r *Resolver) Resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 	if ecs != nil {
 		key += "|" + ecs.String()
 	}
-	ch := r.sf.DoChan(key, func() (v any, err error) {
-		defer r.recoverPanic(&err)
-		sctx, cancel := context.WithTimeout(r.ctx, sharedTimeout)
-		defer cancel()
-		return r.resolveTop(sctx, name, question.Qtype, validate, ecs)
+	a, err := r.resolveShared(ctx, key, func(shared context.Context) (*answer, error) {
+		return r.resolveTop(shared, name, question.Qtype, validate, ecs)
 	})
-	select {
-	case res := <-ch:
-		if res.Err != nil {
-			r.errs.Add(1)
-			return nil, res.Err
-		}
-		return r.buildResponse(q, res.Val.(*answer), validate), nil
-	case <-ctx.Done():
+	if err != nil {
 		r.errs.Add(1)
+		return nil, err
+	}
+	return r.buildResponse(q, a, validate), nil
+}
+
+type pendingQuery struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	answer  *answer
+	err     error
+}
+
+func (r *Resolver) resolveShared(ctx context.Context, key string, resolve func(context.Context) (*answer, error)) (*answer, error) {
+	r.pendingMu.Lock()
+	if r.ctx.Err() != nil {
+		r.pendingMu.Unlock()
+		return nil, errClosed
+	}
+	if err := ctx.Err(); err != nil {
+		r.pendingMu.Unlock()
+		return nil, err
+	}
+	call := r.pending[key]
+	if call == nil {
+		shared, cancel := context.WithTimeout(r.ctx, sharedTimeout)
+		call = &pendingQuery{done: make(chan struct{}), cancel: cancel}
+		r.pending[key] = call
+		r.wg.Add(1)
+		go r.runQuery(shared, key, call, resolve)
+	}
+	call.waiters++
+	r.pendingMu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		r.pendingMu.Lock()
+		if r.pending[key] == call {
+			call.waiters--
+			if call.waiters == 0 {
+				delete(r.pending, key)
+				call.cancel()
+			}
+		}
+		r.pendingMu.Unlock()
 		return nil, ctx.Err()
+	case <-call.done:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if r.ctx.Err() != nil {
+			return nil, errClosed
+		}
+		return call.answer, call.err
+	}
+}
+
+func (r *Resolver) runQuery(ctx context.Context, key string, call *pendingQuery, resolve func(context.Context) (*answer, error)) {
+	defer r.wg.Done()
+	defer call.cancel()
+	defer func() {
+		r.pendingMu.Lock()
+		if r.pending[key] == call {
+			delete(r.pending, key)
+		}
+		r.pendingMu.Unlock()
+		close(call.done)
+	}()
+	defer r.recoverPanic(&call.err)
+	if call.err = ctx.Err(); call.err == nil {
+		call.answer, call.err = resolve(ctx)
 	}
 }
 
@@ -496,6 +564,9 @@ func (r *Resolver) resolveTop(ctx context.Context, name string, qtype uint16, va
 		}
 		sec, ede, err := r.validateChain(ctx, st, ch)
 		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if sec == secBogus {

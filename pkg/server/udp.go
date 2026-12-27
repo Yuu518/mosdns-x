@@ -92,6 +92,9 @@ func (s *Server) ServeUDP(c net.PacketConn) error {
 			meta.SetProtocol(C.ProtocolUDP)
 
 			r, err := handler.ServeDNS(listenerCtx, q, meta)
+			if listenerCtx.Err() != nil {
+				return
+			}
 			if err != nil {
 				s.opts.Logger.Warn("handler err", zap.Error(err))
 				return
@@ -104,7 +107,7 @@ func (s *Server) ServeUDP(c net.PacketConn) error {
 					return
 				}
 				defer buf.Release()
-				if _, err := cmc.writeTo(b, localAddr, ifIndex, remoteAddr); err != nil {
+				if _, err := cmc.writeTo(b, localAddr, ifIndex, remoteAddr); err != nil && listenerCtx.Err() == nil {
 					s.opts.Logger.Warn("failed to write response", zap.Stringer("client", remoteAddr), zap.Error(err))
 				}
 			}

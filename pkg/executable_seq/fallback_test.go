@@ -31,6 +31,135 @@ import (
 	"github.com/pmkol/mosdns-x/pkg/query_context"
 )
 
+type waitingNode struct {
+	NodeLinker
+	started chan context.Context
+	release chan struct{}
+}
+
+func (n *waitingNode) Exec(ctx context.Context, q *query_context.Context, _ ExecutableChainNode) error {
+	n.started <- ctx
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-n.release:
+		q.SetResponse(new(dns.Msg))
+		return nil
+	}
+}
+
+func (n *waitingNode) waitStarted(t *testing.T, ctx context.Context) context.Context {
+	t.Helper()
+	select {
+	case branch := <-n.started:
+		return branch
+	case <-ctx.Done():
+		t.Fatal("branch did not start")
+		return nil
+	}
+}
+
+func startFallback(t *testing.T, f *FallbackNode, next ExecutableChainNode) (context.Context, context.CancelFunc, <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- f.Exec(ctx, query_context.NewContext(new(dns.Msg), nil), next) }()
+	return ctx, cancel, done
+}
+
+func TestFallbackCancellation(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		fast    bool
+		standby bool
+	}{
+		{"delayed", true, false},
+		{"standby", true, true},
+		{"parallel", false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			primary := &waitingNode{started: make(chan context.Context, 1)}
+			secondary := &waitingNode{started: make(chan context.Context, 1)}
+			f := &FallbackNode{
+				primary: primary, secondary: secondary, primaryST: newStatusTracker(1, 3),
+				logger: zap.NewNop(), alwaysStandby: tt.standby,
+			}
+			if tt.fast {
+				f.fastFallbackDuration = time.Second
+			} else {
+				f.primaryST.update(1)
+			}
+			before := f.primaryST.p
+			ctx, cancel, done := startFallback(t, f, nil)
+			branches := []context.Context{primary.waitStarted(t, ctx)}
+			if !tt.fast || tt.standby {
+				branches = append(branches, secondary.waitStarted(t, ctx))
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			for _, branch := range branches {
+				if branch.Err() != context.Canceled {
+					t.Fatal("branch still running after cancellation")
+				}
+			}
+			if len(secondary.started) != 0 {
+				t.Fatal("unexpected secondary query")
+			}
+			f.primaryST.Lock()
+			defer f.primaryST.Unlock()
+			if f.primaryST.p != before {
+				t.Fatal("client cancellation affected primary health")
+			}
+		})
+	}
+}
+
+func TestFallbackRecoveryAfterSecondaryWins(t *testing.T) {
+	primary := &waitingNode{started: make(chan context.Context, 1), release: make(chan struct{})}
+	secondary := &waitingNode{started: make(chan context.Context, 1), release: make(chan struct{})}
+	f := &FallbackNode{
+		primary: primary, secondary: secondary, primaryST: newStatusTracker(1, 1),
+		logger: zap.NewNop(),
+	}
+	f.primaryST.update(1)
+	ctx, cancel, done := startFallback(t, f, nil)
+	probe := primary.waitStarted(t, ctx)
+	secondary.waitStarted(t, ctx)
+	close(secondary.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if probe.Err() != nil {
+		t.Fatal("lost primary health sample after secondary won")
+	}
+	close(primary.release)
+	<-probe.Done()
+	if !f.primaryST.good() {
+		t.Fatal("successful primary did not clear fallback status")
+	}
+}
+
+func TestFallbackCancellationDuringNext(t *testing.T) {
+	primary := &waitingNode{started: make(chan context.Context, 1)}
+	next := &waitingNode{started: make(chan context.Context, 1)}
+	f := &FallbackNode{
+		primary: primary, secondary: WrapExecutable(&DummyExecutable{WantR: new(dns.Msg)}),
+		primaryST: newStatusTracker(1, 3), logger: zap.NewNop(),
+	}
+	f.primaryST.update(1)
+	ctx, cancel, done := startFallback(t, f, next)
+	probe := primary.waitStarted(t, ctx)
+	next.waitStarted(t, ctx)
+	cancel()
+	if err := <-done; err != context.Canceled || probe.Err() != context.Canceled {
+		t.Fatalf("request=%v, primary=%v", err, probe.Err())
+	}
+}
+
 func Test_FallbackECS_fallback(t *testing.T) {
 	r1 := new(dns.Msg)
 	r2 := new(dns.Msg)

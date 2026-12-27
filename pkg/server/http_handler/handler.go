@@ -81,6 +81,9 @@ func NewHandler(opts HandlerOpts) (*Handler, error) {
 }
 
 func (h *Handler) warnErr(req Request, err error) {
+	if req.Context().Err() == context.Canceled {
+		return
+	}
 	h.opts.Logger.Warn(err.Error(), zap.String("from", req.GetRemoteAddr()), zap.String("method", req.Method()), zap.String("url", req.RequestURI()))
 }
 
@@ -114,6 +117,10 @@ type TlsInfo struct {
 }
 
 func (h *Handler) ServeHTTP(w ResponseWriter, req Request) {
+	ctx := req.Context()
+	if ctx.Err() == context.Canceled {
+		return
+	}
 	// get remote addr from header and request
 	meta := new(C.RequestMeta)
 	if addr, err := getRemoteAddr(req, h.opts.SrcIPHeader); err == nil {
@@ -193,6 +200,9 @@ func (h *Handler) ServeHTTP(w ResponseWriter, req Request) {
 		}
 
 		b, err = io.ReadAll(io.LimitReader(req.Body(), dns.MaxMsgSize))
+		if ctx.Err() == context.Canceled {
+			return
+		}
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			w.Write([]byte("invalid request body"))
@@ -219,7 +229,10 @@ func (h *Handler) ServeHTTP(w ResponseWriter, req Request) {
 		h.opts.Logger.Debug(fmt.Sprintf("irregular message id: %d", m.Id))
 	}
 
-	r, err := h.opts.DNSHandler.ServeDNS(req.Context(), m, meta)
+	r, err := h.opts.DNSHandler.ServeDNS(ctx, m, meta)
+	if ctx.Err() == context.Canceled {
+		return
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		w.Write([]byte("handle response failed"))
@@ -236,6 +249,9 @@ func (h *Handler) ServeHTTP(w ResponseWriter, req Request) {
 	}
 	defer buf.Release()
 
+	if ctx.Err() == context.Canceled {
+		return
+	}
 	w.Header().Set("Content-Type", "application/dns-message")
 	w.Header().Set("Cache-Control", fmt.Sprintf("max-age=%d", dnsutils.GetMinimalTTL(r)))
 	w.WriteHeader(http.StatusOK)

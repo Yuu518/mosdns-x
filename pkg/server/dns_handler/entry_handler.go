@@ -93,6 +93,9 @@ func NewEntryHandler(opts EntryHandlerOpts) (*EntryHandler, error) {
 // If entry returns an error, a SERVFAIL response will be returned.
 // If entry returns without a response, a REFUSED response will be returned.
 func (h *EntryHandler) ServeDNS(ctx context.Context, req *dns.Msg, meta *query_context.RequestMeta) (*dns.Msg, error) {
+	if ctx.Err() == context.Canceled {
+		return nil, context.Canceled
+	}
 	// apply timeout to ctx
 	ddl := time.Now().Add(h.opts.QueryTimeout)
 	ctxDdl, ok := ctx.Deadline()
@@ -119,6 +122,9 @@ func (h *EntryHandler) ServeDNS(ctx context.Context, req *dns.Msg, meta *query_c
 	// exec entry
 	qCtx := query_context.NewContext(req, meta)
 	err := h.opts.Entry.Exec(ctx, qCtx, nil)
+	if ctx.Err() == context.Canceled {
+		return nil, context.Canceled
+	}
 	respMsg := qCtx.R()
 	if err != nil {
 		h.opts.Logger.Warn("entry returned an err", qCtx.InfoField(), zap.Error(err))

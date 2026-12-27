@@ -89,24 +89,20 @@ func (p *ParallelNode) exec(ctx context.Context, qCtx *query_context.Context) er
 
 	t := len(p.s)
 	c := make(chan *parallelECSResult, len(p.s)) // use buf chan to avoid blocking.
+	timeout := p.timeout
+	if timeout <= 0 {
+		timeout = defaultParallelTimeout
+	}
 
 	for i, n := range p.s {
-		i := i
-		n := n
-		qCtxCopy := qCtx.Copy()
-
-		var pCtx context.Context
-		var cancel func()
-		if p.timeout > 0 {
-			pCtx, cancel = context.WithTimeout(context.Background(), p.timeout)
-		} else {
-			pCtx, cancel = context.WithTimeout(ctx, defaultParallelTimeout)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-
+		qCtxCopy := qCtx.Copy()
+		branchCtx, cancel := context.WithTimeout(ctx, timeout)
 		go func() {
 			defer cancel()
-
-			err := ExecChainNode(pCtx, qCtxCopy, n)
+			err := ExecChainNode(branchCtx, qCtxCopy, n)
 			c <- &parallelECSResult{
 				qCtx: qCtxCopy,
 				err:  err,
