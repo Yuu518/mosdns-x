@@ -69,8 +69,8 @@ func NewFilter(bp *coremain.BP, args *Args) *Filter {
 		if len(opts) == 0 {
 			return nil
 		}
-		m := make(map[uint16]struct{})
-		for _, option := range args.Keep {
+		m := make(map[uint16]struct{}, len(opts))
+		for _, option := range opts {
 			m[option] = struct{}{}
 		}
 		return m

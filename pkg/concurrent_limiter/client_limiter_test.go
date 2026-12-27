@@ -22,6 +22,7 @@ package concurrent_limiter
 import (
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -59,6 +60,27 @@ func Test_HPClientLimiter(t *testing.T) {
 	if remain := limiter.m.Len(); remain != 0 {
 		t.Fatal("gc test failed")
 	}
+}
+
+func TestCleanerInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l, err := NewHPClientLimiter(HPLimiterOpts{Threshold: 1, CleanerInterval: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		l.AcquireToken(netip.MustParseAddr("192.0.2.1"))
+		time.Sleep(counterIdleTimeout)
+		synctest.Wait()
+		if l.m.Len() != 1 {
+			t.Fatal("counter removed too early")
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if l.m.Len() != 0 {
+			t.Fatal("expired counter not removed")
+		}
+	})
 }
 
 func Benchmark_HPClientLimiter_AcquireToken(b *testing.B) {

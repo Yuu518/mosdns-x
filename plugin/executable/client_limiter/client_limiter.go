@@ -21,7 +21,6 @@ package client_limiter
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -49,28 +48,21 @@ var _ coremain.ExecutablePlugin = (*Limiter)(nil)
 type Limiter struct {
 	*coremain.BP
 
-	closeOnce   sync.Once
-	closeNotify chan struct{}
-	hpLimiter   *concurrent_limiter.HPClientLimiter
+	hpLimiter *concurrent_limiter.HPClientLimiter
 }
 
 func NewLimiter(bp *coremain.BP, args *Args) (*Limiter, error) {
 	hpl, err := concurrent_limiter.NewHPClientLimiter(concurrent_limiter.HPLimiterOpts{
-		Threshold: args.MaxQPS,
-		Interval:  time.Second,
-		IPv4Mask:  args.V4Mask,
-		IPv6Mask:  args.V6Mask,
+		Threshold:       args.MaxQPS,
+		Interval:        time.Second,
+		IPv4Mask:        args.V4Mask,
+		IPv6Mask:        args.V6Mask,
+		CleanerInterval: 5 * time.Second,
 	})
 	if err != nil {
 		return nil, err
 	}
-	l := &Limiter{
-		BP:          bp,
-		hpLimiter:   hpl,
-		closeNotify: make(chan struct{}),
-	}
-	go l.cleanerLoop()
-	return l, nil
+	return &Limiter{BP: bp, hpLimiter: hpl}, nil
 }
 
 func (l *Limiter) Exec(ctx context.Context, qCtx *query_context.Context, next executable_seq.ExecutableChainNode) error {
@@ -88,23 +80,7 @@ func (l *Limiter) Exec(ctx context.Context, qCtx *query_context.Context, next ex
 }
 
 func (l *Limiter) Close() error {
-	l.closeOnce.Do(func() {
-		close(l.closeNotify)
-	})
 	return l.hpLimiter.Close()
-}
-
-func (l *Limiter) cleanerLoop() {
-	ticker := time.NewTicker(time.Second * 5)
-	defer ticker.Stop()
-	for {
-		select {
-		case now := <-ticker.C:
-			l.hpLimiter.GC(now)
-		case <-l.closeNotify:
-			return
-		}
-	}
 }
 
 // Init is a handler.NewPluginFunc.

@@ -73,7 +73,11 @@ func (l *logger) Exec(ctx context.Context, qCtx *C.Context, next executable_seq.
 
 	q := qCtx.Q()
 	if len(q.Question) != 1 {
-		return nil
+		return err
+	}
+	entry := l.L().Check(zap.InfoLevel, l.args.Msg)
+	if entry == nil {
+		return err
 	}
 	question := q.Question[0]
 	respRcode := -1
@@ -81,24 +85,25 @@ func (l *logger) Exec(ctx context.Context, qCtx *C.Context, next executable_seq.
 		respRcode = r.Rcode
 	}
 
-	inboundInfo := []zap.Field{
+	meta := qCtx.ReqMeta()
+	fields := make([]zap.Field, 0, 10)
+	fields = append(fields,
 		zap.Uint32("uqid", qCtx.Id()),
-		zap.Stringer("client", qCtx.ReqMeta().GetClientAddr()),
-		zap.String("protocol", qCtx.ReqMeta().GetProtocol()),
-	}
-	switch qCtx.ReqMeta().GetProtocol() {
-	case C.ProtocolHTTPS, C.ProtocolH2, C.ProtocolH3, C.ProtocolQUIC, C.ProtocolTLS:
-		inboundInfo = append(inboundInfo, zap.String("server_name", qCtx.ReqMeta().GetServerName()))
-	}
-	l.BP.L().Info(
-		l.args.Msg,
-		append(inboundInfo,
-			zap.String("qname", question.Name),
-			zap.Uint16("qtype", question.Qtype),
-			zap.Uint16("qclass", question.Qclass),
-			zap.Int("resp_rcode", respRcode),
-			zap.Duration("elapsed", time.Since(qCtx.StartTime())),
-			zap.Error(err))...,
+		zap.Stringer("client", meta.GetClientAddr()),
+		zap.String("protocol", meta.GetProtocol()),
 	)
+	switch meta.GetProtocol() {
+	case C.ProtocolHTTPS, C.ProtocolH2, C.ProtocolH3, C.ProtocolQUIC, C.ProtocolTLS:
+		fields = append(fields, zap.String("server_name", meta.GetServerName()))
+	}
+	fields = append(fields,
+		zap.String("qname", question.Name),
+		zap.Uint16("qtype", question.Qtype),
+		zap.Uint16("qclass", question.Qclass),
+		zap.Int("resp_rcode", respRcode),
+		zap.Duration("elapsed", time.Since(qCtx.StartTime())),
+		zap.Error(err),
+	)
+	entry.Write(fields...)
 	return err
 }

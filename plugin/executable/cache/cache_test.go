@@ -1,25 +1,178 @@
 package cache
 
 import (
+	"context"
 	"net"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/pmkol/mosdns-x/coremain"
 	"github.com/pmkol/mosdns-x/pkg/cache/mem_cache"
 	"github.com/pmkol/mosdns-x/pkg/dnsutils"
+	"github.com/pmkol/mosdns-x/pkg/executable_seq"
+	"github.com/pmkol/mosdns-x/pkg/query_context"
+	"github.com/pmkol/mosdns-x/plugin/executable/ttl"
 )
 
-func newTestCache(t *testing.T, lazyTTL int) *cachePlugin {
+func newTestCache(t testing.TB, lazyTTL int) *cachePlugin {
 	t.Helper()
 	c := &cachePlugin{
-		args:    &Args{LazyCacheTTL: lazyTTL, LazyCacheReplyTTL: 5},
-		backend: mem_cache.NewMemCache(1024, time.Hour),
+		BP:           coremain.NewBP("test", PluginType, nil, nil),
+		args:         &Args{LazyCacheTTL: lazyTTL, LazyCacheReplyTTL: 5},
+		backend:      mem_cache.NewMemCache(1024, time.Hour),
+		queryTotal:   prometheus.NewCounter(prometheus.CounterOpts{Name: "query_total"}),
+		hitTotal:     prometheus.NewCounter(prometheus.CounterOpts{Name: "hit_total"}),
+		lazyHitTotal: prometheus.NewCounter(prometheus.CounterOpts{Name: "lazy_hit_total"}),
 	}
 	t.Cleanup(func() { c.Close() })
 	return c
+}
+
+func TestCacheMissDownstreamError(t *testing.T) {
+	c := newTestCache(t, 0)
+	q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+	qCtx := query_context.NewContext(q, nil)
+	fail := executable_seq.WrapExecutable(&executable_seq.DummyExecutable{WantErr: context.Canceled})
+	for _, fallback := range []*dns.Msg{nil, dnsutils.GenEmptyReply(q, dns.RcodeSuccess)} {
+		qCtx.SetResponse(fallback)
+		if err := c.Exec(t.Context(), qCtx, fail); err != context.Canceled {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if qCtx.R() != fallback || c.backend.Len() != 0 {
+			t.Fatal("failed query changed the fallback or populated the cache")
+		}
+	}
+	r := dnsutils.GenEmptyReply(q, dns.RcodeSuccess)
+	if err := c.Exec(t.Context(), qCtx, executable_seq.WrapExecutable(&executable_seq.DummyExecutable{WantR: r})); err != nil {
+		t.Fatal(err)
+	}
+	qCtx.SetResponse(nil)
+	if err := c.Exec(t.Context(), qCtx, fail); err != nil || qCtx.R() == nil {
+		t.Fatalf("expected a cache hit after success, got %v, err=%v", qCtx.R(), err)
+	}
+}
+
+func TestCacheMissRestoresFallback(t *testing.T) {
+	c := newTestCache(t, 0)
+	q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+	limit, err := ttl.Init(nil, &ttl.Args{MaximumTTL: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, first := range []executable_seq.Executable{
+		&executable_seq.DummyExecutable{WantR: dnsutils.GenEmptyReply(q, dns.RcodeSuccess)},
+		limit.(executable_seq.Executable),
+	} {
+		qCtx := query_context.NewContext(q, nil)
+		fallback := dnsutils.GenEmptyReply(q, dns.RcodeSuccess)
+		qCtx.SetResponse(fallback)
+		next := executable_seq.WrapExecutable(first)
+		next.LinkNext(executable_seq.WrapExecutable(&executable_seq.DummyExecutable{WantErr: context.Canceled}))
+		if err := c.Exec(t.Context(), qCtx, next); err != context.Canceled {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if qCtx.R() != fallback || fallback.Ns[0].Header().Ttl != 300 || c.backend.Len() != 0 {
+			t.Errorf("failed chain starting with %T did not preserve fallback: %v", first, qCtx.R())
+		}
+	}
+}
+
+func TestLazyUpdateDownstreamError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestCache(t, 60)
+		q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+		key, err := c.getMsgKey(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := dnsutils.GenEmptyReply(q, dns.RcodeSuccess)
+		r.Ns[0].Header().Ttl = 1
+		if err := c.tryStoreMsg(key, r); err != nil {
+			t.Fatal(err)
+		}
+		_, stored, expires := c.backend.Get(key)
+		time.Sleep(time.Second)
+		qCtx := query_context.NewContext(q, nil)
+		qCtx.SetResponse(dnsutils.GenEmptyReply(q, dns.RcodeSuccess))
+		fail := executable_seq.WrapExecutable(&executable_seq.DummyExecutable{WantErr: context.DeadlineExceeded})
+		if err := c.Exec(t.Context(), qCtx, fail); err != nil {
+			t.Fatal(err)
+		}
+		if got := qCtx.R(); got == nil || len(got.Ns) != 1 || got.Ns[0].Header().Ttl != 5 {
+			t.Fatalf("expected lazy hit, got %v", got)
+		}
+		synctest.Wait()
+		if _, s, e := c.backend.Get(key); !s.Equal(stored) || !e.Equal(expires) {
+			t.Fatal("failed refresh renewed the entry")
+		}
+	})
+}
+
+type blockedUpdate struct {
+	executable_seq.NodeLinker
+	calls   atomic.Int32
+	release chan struct{}
+}
+
+func (u *blockedUpdate) Exec(ctx context.Context, qCtx *query_context.Context, _ executable_seq.ExecutableChainNode) error {
+	u.calls.Add(1)
+	select {
+	case <-u.release:
+		return nil
+	case <-ctx.Done():
+	}
+	qCtx.SetResponse(dnsutils.GenEmptyReply(qCtx.Q(), dns.RcodeSuccess))
+	return nil
+}
+
+func TestLazyUpdateConcurrentKeys(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestCache(t, 60)
+		next := new(blockedUpdate)
+		a := query_context.NewContext(new(dns.Msg).SetQuestion("a.example.", dns.TypeA), nil)
+		b := query_context.NewContext(new(dns.Msg).SetQuestion("b.example.", dns.TypeA), nil)
+		c.doLazyUpdate("a", a, next)
+		c.doLazyUpdate("b", b, next)
+		for range 49 {
+			go c.doLazyUpdate("a", a.Copy(), next)
+			go c.doLazyUpdate("b", b.Copy(), next)
+		}
+		synctest.Wait()
+		if got := next.calls.Load(); got != 2 {
+			t.Fatalf("got %d updates, want one per key", got)
+		}
+		time.Sleep(defaultLazyUpdateTimeout)
+		synctest.Wait()
+		if c.backend.Len() != 0 || a.R() != nil || b.R() != nil {
+			t.Fatal("timed out update populated cache or changed caller response")
+		}
+		for range 2 {
+			r := dnsutils.GenEmptyReply(a.Q(), dns.RcodeSuccess)
+			c.doLazyUpdate("a", a, executable_seq.WrapExecutable(&executable_seq.DummyExecutable{WantR: r}))
+			synctest.Wait()
+			if v, stored, _ := c.backend.Get("a"); v == nil || !stored.Equal(time.Now()) {
+				t.Fatal("next update did not run")
+			}
+			time.Sleep(time.Second)
+		}
+	})
+}
+
+func BenchmarkLazyUpdateBusy(b *testing.B) {
+	c := newTestCache(b, 60)
+	qCtx := query_context.NewContext(new(dns.Msg).SetQuestion("example.com.", dns.TypeA), nil)
+	next := &blockedUpdate{release: make(chan struct{})}
+	defer close(next.release)
+	c.doLazyUpdate("key", qCtx, next)
+	b.ReportAllocs()
+	for b.Loop() {
+		c.doLazyUpdate("key", qCtx, next)
+	}
 }
 
 func TestEmptyAnswerTTL(t *testing.T) {

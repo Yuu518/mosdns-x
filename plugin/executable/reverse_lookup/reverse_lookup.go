@@ -138,7 +138,10 @@ func (p *reverseLookup) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 func (p *reverseLookup) lookup(n netip.Addr) string {
-	v, _, _ := p.c.Get(as16(n).String())
+	v, _, expires := p.c.Get(as16(n).String())
+	if v == nil || !time.Now().Before(expires) {
+		return ""
+	}
 	return string(v)
 }
 
@@ -176,6 +179,7 @@ func (p *reverseLookup) saveIPs(q, r *dns.Msg) {
 	}
 
 	now := time.Now()
+	expires := now.Add(time.Duration(p.args.TTL) * time.Second)
 	for _, rr := range r.Answer {
 		var ip net.IP
 		switch rr := rr.(type) {
@@ -191,15 +195,11 @@ func (p *reverseLookup) saveIPs(q, r *dns.Msg) {
 		if !ok {
 			continue
 		}
-		h := rr.Header()
-		if int(h.Ttl) > p.args.TTL {
-			h.Ttl = uint32(p.args.TTL)
-		}
-		name := h.Name
+		name := rr.Header().Name
 		if len(q.Question) == 1 {
 			name = q.Question[0].Name
 		}
-		p.c.Store(as16(addr).String(), []byte(name), now, now.Add(time.Duration(p.args.TTL)*time.Second))
+		p.c.Store(as16(addr).String(), []byte(name), now, expires)
 	}
 }
 

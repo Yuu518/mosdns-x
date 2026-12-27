@@ -32,6 +32,34 @@ example.com.  IN  A     192.0.2.1
 1.example.com.  IN  AAAA     2001:db8:10::1
 `
 
+func TestReplyIsolatesRecords(t *testing.T) {
+	m := new(Matcher)
+	if err := m.Load(strings.NewReader(data + "example.com. IN A 192.0.2.2\n")); err != nil {
+		t.Fatal(err)
+	}
+	q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+	q.Question = append(q.Question, dns.Question{Name: "1.example.com.", Qtype: dns.TypeAAAA, Qclass: dns.ClassINET})
+	r := m.Reply(q)
+	if r == nil || len(r.Answer) != 3 {
+		t.Fatalf("expected three records, got %v", r)
+	}
+	for _, rr := range r.Answer {
+		rr.Header().Ttl = 2
+	}
+	r.Answer[0].(*dns.A).A[0] = 0xff
+	r.Answer[2].(*dns.AAAA).AAAA[0] = 0xff
+
+	next := m.Reply(q)
+	for i, rr := range next.Answer {
+		if rr.Header().Ttl != 3600 || rr == r.Answer[i] {
+			t.Fatalf("shared record: %v", rr)
+		}
+	}
+	if next.Answer[0].(*dns.A).A.String() != "192.0.2.1" || next.Answer[2].(*dns.AAAA).AAAA.String() != "2001:db8:10::1" {
+		t.Fatalf("shared address bytes: %v", next)
+	}
+}
+
 func TestMatcher(t *testing.T) {
 	m := new(Matcher)
 	err := m.Load(strings.NewReader(data))

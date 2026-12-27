@@ -75,8 +75,11 @@ func (m *Matcher) Reply(q *dns.Msg) *dns.Msg {
 			if r == nil {
 				r = new(dns.Msg)
 				r.SetReply(q)
+				r.Answer = make([]dns.RR, 0, len(rr))
 			}
-			r.Answer = append(r.Answer, rr...)
+			for _, record := range rr {
+				r.Answer = append(r.Answer, dns.Copy(record))
+			}
 		}
 	}
 	return r

@@ -22,6 +22,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -29,7 +30,6 @@ import (
 	"github.com/miekg/dns"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
-	"golang.org/x/sync/singleflight"
 
 	"github.com/pmkol/mosdns-x/coremain"
 	"github.com/pmkol/mosdns-x/pkg/cache"
@@ -75,9 +75,11 @@ type cachePlugin struct {
 	*coremain.BP
 	args *Args
 
-	whenHit      executable_seq.Executable
-	backend      cache.Backend
-	lazyUpdateSF singleflight.Group
+	whenHit executable_seq.Executable
+	backend cache.Backend
+
+	lazyMu      sync.Mutex
+	lazyUpdates map[string]struct{}
 
 	queryTotal   prometheus.Counter
 	hitTotal     prometheus.Counter
@@ -188,14 +190,18 @@ func (c *cachePlugin) Exec(ctx context.Context, qCtx *query_context.Context, nex
 
 	// cache miss, run the entry and try to store its response.
 	c.L().Debug("cache miss", qCtx.InfoField())
-	err = executable_seq.ExecChainNode(ctx, qCtx, next)
-	r := qCtx.R()
-	if r != nil {
-		if err := c.tryStoreMsg(msgKey, r); err != nil {
-			c.L().Error("cache store", qCtx.InfoField(), zap.Error(err))
-		}
+	fallback := qCtx.R()
+	if fallback != nil && next != nil {
+		qCtx.SetResponse(fallback.Copy())
 	}
-	return err
+	if err := executable_seq.ExecChainNode(ctx, qCtx, next); err != nil {
+		if fallback != nil {
+			qCtx.SetResponse(fallback)
+		}
+		return err
+	}
+	c.storeResponse(msgKey, qCtx)
+	return nil
 }
 
 // getMsgKey returns a string key for the query msg, or an empty
@@ -284,30 +290,50 @@ func (c *cachePlugin) lookupCache(msgKey string) (r *dns.Msg, lazyHit bool, err 
 }
 
 // doLazyUpdate starts a new goroutine to execute next node and update the cache in the background.
-// It has an inner singleflight.Group to de-duplicate same msgKey.
 func (c *cachePlugin) doLazyUpdate(msgKey string, qCtx *query_context.Context, next executable_seq.ExecutableChainNode) {
+	c.lazyMu.Lock()
+	if _, ok := c.lazyUpdates[msgKey]; ok {
+		c.lazyMu.Unlock()
+		return
+	}
+	if c.lazyUpdates == nil {
+		c.lazyUpdates = make(map[string]struct{})
+	}
+	c.lazyUpdates[msgKey] = struct{}{}
+	c.lazyMu.Unlock()
+
 	lazyQCtx := qCtx.Copy()
-	lazyUpdateFunc := func() (interface{}, error) {
+	go func() {
+		defer func() {
+			c.lazyMu.Lock()
+			delete(c.lazyUpdates, msgKey)
+			c.lazyMu.Unlock()
+		}()
+
 		c.L().Debug("start lazy cache update", lazyQCtx.InfoField())
-		defer c.lazyUpdateSF.Forget(msgKey)
 		lazyCtx, cancel := context.WithTimeout(context.Background(), defaultLazyUpdateTimeout)
 		defer cancel()
 
 		err := executable_seq.ExecChainNode(lazyCtx, lazyQCtx, next)
+		if err == nil {
+			err = lazyCtx.Err()
+		}
 		if err != nil {
 			c.L().Warn("failed to update lazy cache", lazyQCtx.InfoField(), zap.Error(err))
+			return
 		}
 
-		r := lazyQCtx.R()
-		if r != nil {
-			if err := c.tryStoreMsg(msgKey, r); err != nil {
-				c.L().Error("cache store", lazyQCtx.InfoField(), zap.Error(err))
-			}
-		}
+		c.storeResponse(msgKey, lazyQCtx)
 		c.L().Debug("lazy cache updated", lazyQCtx.InfoField())
-		return nil, nil
+	}()
+}
+
+func (c *cachePlugin) storeResponse(key string, qCtx *query_context.Context) {
+	if r := qCtx.R(); r != nil {
+		if err := c.tryStoreMsg(key, r); err != nil {
+			c.L().Error("cache store", qCtx.InfoField(), zap.Error(err))
+		}
 	}
-	c.lazyUpdateSF.DoChan(msgKey, lazyUpdateFunc) // DoChan won't block this goroutine
 }
 
 // tryStoreMsg tries to store r to cache. If r should be cached.

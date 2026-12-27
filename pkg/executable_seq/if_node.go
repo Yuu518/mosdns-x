@@ -22,6 +22,7 @@ package executable_seq
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"sync"
 
 	"github.com/Knetic/govaluate"
@@ -98,17 +99,16 @@ func ParseConditionNode(
 }
 
 type conditionMatcher struct {
-	lg           *zap.Logger
-	expr         *govaluate.EvaluableExpression
-	matchers     map[string]Matcher
-	paramsPHPool sync.Pool
+	lg         *zap.Logger
+	expr       *govaluate.EvaluableExpression
+	matchers   map[string]Matcher
+	paramsPool sync.Pool
 }
 
 func newConditionMatcher(lg *zap.Logger, s string, matchers map[string]Matcher) (*conditionMatcher, error) {
 	cm := &conditionMatcher{
-		lg:           lg,
-		matchers:     make(map[string]Matcher),
-		paramsPHPool: sync.Pool{},
+		lg:       lg,
+		matchers: make(map[string]Matcher),
 	}
 
 	expr, err := govaluate.NewEvaluableExpression(s)
@@ -139,94 +139,66 @@ func newConditionMatcher(lg *zap.Logger, s string, matchers map[string]Matcher) 
 	return cm, nil
 }
 
-type exprResult int
-
-const (
-	exprResultNull exprResult = iota
-	exprResultFalse
-	exprResultTrue
-)
-
-func (r exprResult) String() string {
-	switch r {
-	case exprResultNull:
-		return "nil"
-	case exprResultFalse:
-		return "false"
-	case exprResultTrue:
-		return "true"
-	default:
-		return "invalid"
-	}
+type exprParams struct {
+	ctx      context.Context
+	qCtx     *query_context.Context
+	matchers map[string]Matcher
+	results  map[string]bool
 }
 
-type exprParamsPlaceHolder struct {
-	f   map[string]func() (bool, error)
-	res map[string]exprResult
-}
-
-func newExprParamsPlaceHolder() *exprParamsPlaceHolder {
-	return &exprParamsPlaceHolder{
-		f:   make(map[string]func() (bool, error)),
-		res: make(map[string]exprResult),
-	}
-}
-
-func (e *exprParamsPlaceHolder) Get(name string) (interface{}, error) {
-	f, ok := e.f[name]
+func (e *exprParams) Get(name string) (interface{}, error) {
+	matcher, ok := e.matchers[name]
 	if !ok {
 		return nil, fmt.Errorf("cannot find var %s", name)
 	}
-	res, err := f()
+	res, err := matcher.Match(e.ctx, e.qCtx)
 	if err != nil {
 		return nil, err
 	}
-	if res == true {
-		e.res[name] = exprResultTrue
-	} else {
-		e.res[name] = exprResultFalse
+	if e.results != nil {
+		e.results[name] = res
 	}
 	return res, nil
 }
 
-func (e *exprParamsPlaceHolder) setCall(name string, f func() (bool, error)) {
-	e.f[name] = f
-}
-
 // A helper func for better log.
-func (e *exprParamsPlaceHolder) makeResultZapFields(queryInfoField zap.Field, res bool) []zap.Field {
-	o := make([]zap.Field, 2, len(e.res)+2)
-	o[0] = queryInfoField
+func (e *exprParams) makeResultZapFields(res bool) []zap.Field {
+	o := make([]zap.Field, 2, len(e.results)+2)
+	o[0] = e.qCtx.InfoField()
 	o[1] = zap.Bool("result", res)
-	for s, result := range e.res {
-		o = append(o, zap.Stringer(s, result))
+	for s, result := range e.results {
+		o = append(o, zap.String(s, strconv.FormatBool(result)))
 	}
 	return o
 }
 
 func (m *conditionMatcher) Match(ctx context.Context, qCtx *query_context.Context) (bool, error) {
-	paramsPH, ok := m.paramsPHPool.Get().(*exprParamsPlaceHolder)
+	params, ok := m.paramsPool.Get().(*exprParams)
 	if !ok {
-		paramsPH = newExprParamsPlaceHolder()
+		params = &exprParams{matchers: m.matchers}
 	}
-	defer m.paramsPHPool.Put(paramsPH)
+	params.ctx, params.qCtx = ctx, qCtx
+	if !m.lg.Core().Enabled(zap.DebugLevel) {
+		params.results = nil
+	} else if params.results == nil {
+		params.results = make(map[string]bool, len(m.matchers))
+	}
+	defer func() {
+		params.ctx, params.qCtx = nil, nil
+		clear(params.results)
+		m.paramsPool.Put(params)
+	}()
 
-	for tag, matcher := range m.matchers {
-		matcher := matcher
-		f := func() (bool, error) {
-			return matcher.Match(ctx, qCtx)
-		}
-		paramsPH.setCall(tag, f)
-	}
-	out, err := m.expr.Eval(paramsPH)
+	out, err := m.expr.Eval(params)
 	if err != nil {
 		return false, err
 	}
 	res := out.(bool)
-	m.lg.Debug(
-		"condition matcher result",
-		paramsPH.makeResultZapFields(qCtx.InfoField(), res)...,
-	)
+	if params.results != nil {
+		if entry := m.lg.Check(zap.DebugLevel, "condition matcher result"); entry != nil {
+			entry.Write(params.makeResultZapFields(res)...)
+		}
+	}
 	return res, nil
 }
 
