@@ -57,7 +57,14 @@ func TestSimpleCondition(t *testing.T) {
 		{"a", true}, {"!a", true}, {"!b", true}, {"!fail", true},
 		{"a && b && fail", true}, {"b || a || fail", true},
 		{"a && fail", true}, {"b || fail", true}, {"[a]", true},
+		{"(a)", true}, {"((b))", true}, {"!(a)", true}, {"(!([b]))", true},
+		{"(b) || (a)", true}, {"(a) && (a)", true},
+		{"(!(fail))", true}, {"(a) || (fail)", true}, {"(b) && (fail)", true},
+		{"((a && b) && fail)", true}, {"(b || (a || fail))", true},
+		{"(a) && (fail)", true}, {"(b) || (fail)", true},
 		{"a && (b || fail)", false}, {"a || b && fail", false}, {"a == b", false},
+		{"!(a && b)", false}, {"(!a) || b", false}, {"a && !(b)", false},
+		{"!(!a)", false}, {"((a || b) && fail)", false}, {"(a == b)", false},
 	} {
 		t.Run(tt.expr, func(t *testing.T) {
 			m, err := newConditionMatcher(zap.NewNop(), tt.expr, matchers)
@@ -77,10 +84,20 @@ func TestSimpleCondition(t *testing.T) {
 	}
 }
 
+func TestSimpleConditionInvalidGrouping(t *testing.T) {
+	matchers := map[string]Matcher{"a": &DummyMatcher{Matched: true}, "b": &DummyMatcher{}}
+	for _, expr := range []string{"()", "a || ()", "(a)(b)", "(a) b", "a) && (b"} {
+		m, err := newConditionMatcher(zap.NewNop(), expr, matchers)
+		if err == nil && m.simple != nil {
+			t.Errorf("unexpected simple condition for %q", expr)
+		}
+	}
+}
+
 func TestSimpleConditionDebug(t *testing.T) {
 	level := zap.NewAtomicLevelAt(zap.InfoLevel)
 	core, logs := observer.New(level)
-	m, err := newConditionMatcher(zap.New(core), "a || fail", map[string]Matcher{
+	m, err := newConditionMatcher(zap.New(core), "(a) || (fail)", map[string]Matcher{
 		"a": &DummyMatcher{Matched: true}, "fail": &DummyMatcher{WantErr: context.Canceled},
 	})
 	if err != nil {
@@ -100,10 +117,10 @@ func TestSimpleConditionDebug(t *testing.T) {
 }
 
 func BenchmarkConditionMatcher(b *testing.B) {
-	for _, expr := range []string{"a", "a && b && c"} {
+	for _, expr := range []string{"a", "a && b && c", "(a)", "!(no)", "(no) || (a)"} {
 		b.Run(expr, func(b *testing.B) {
 			yes := &DummyMatcher{Matched: true}
-			m, err := newConditionMatcher(zap.NewNop(), expr, map[string]Matcher{"a": yes, "b": yes, "c": yes})
+			m, err := newConditionMatcher(zap.NewNop(), expr, map[string]Matcher{"a": yes, "b": yes, "c": yes, "no": &DummyMatcher{}})
 			if err != nil {
 				b.Fatal(err)
 			}

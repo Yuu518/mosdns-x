@@ -113,27 +113,51 @@ type simpleCondition struct {
 }
 
 func compileSimpleCondition(tokens []govaluate.ExpressionToken, matchers map[string]Matcher) *simpleCondition {
-	not := len(tokens) == 2 && tokens[0].Kind == govaluate.PREFIX && tokens[0].Value == "!"
-	if not {
-		tokens = tokens[1:]
-	}
-	if len(tokens)%2 == 0 {
-		return nil
-	}
-	terms := make([]Matcher, 0, len(tokens)/2+1)
-	for i, token := range tokens {
-		if i%2 == 1 {
-			if token.Kind != govaluate.LOGICALOP || token.Value != tokens[1].Value || (token.Value != "&&" && token.Value != "||") {
+	terms := make([]Matcher, 0, len(matchers))
+	var op string
+	depth := 0
+	wantTerm := true
+	negate := false
+	for _, token := range tokens {
+		switch token.Kind {
+		case govaluate.CLAUSE:
+			if !wantTerm {
 				return nil
 			}
-			continue
-		}
-		if token.Kind != govaluate.VARIABLE {
+			depth++
+		case govaluate.CLAUSE_CLOSE:
+			if wantTerm || depth == 0 {
+				return nil
+			}
+			depth--
+		case govaluate.PREFIX:
+			if len(terms) != 0 || negate || token.Value != "!" {
+				return nil
+			}
+			negate = true
+		case govaluate.VARIABLE:
+			if !wantTerm {
+				return nil
+			}
+			terms = append(terms, matchers[token.Value.(string)])
+			wantTerm = false
+		case govaluate.LOGICALOP:
+			if wantTerm || negate || (token.Value != "&&" && token.Value != "||") {
+				return nil
+			}
+			if op != "" && token.Value != op {
+				return nil
+			}
+			op = token.Value.(string)
+			wantTerm = true
+		default:
 			return nil
 		}
-		terms = append(terms, matchers[token.Value.(string)])
 	}
-	return &simpleCondition{terms: terms, shortCircuitValue: len(tokens) > 1 && tokens[1].Value == "||", negate: not}
+	if wantTerm || depth != 0 {
+		return nil
+	}
+	return &simpleCondition{terms: terms, shortCircuitValue: op == "||", negate: negate}
 }
 
 func (s *simpleCondition) match(ctx context.Context, qCtx *query_context.Context) (bool, error) {
