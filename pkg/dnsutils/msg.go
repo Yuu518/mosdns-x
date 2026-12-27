@@ -168,6 +168,11 @@ func FakeSOA(name string) *dns.SOA {
 
 // GetMsgKey unpacks m and set its id to salt.
 func GetMsgKey(m *dns.Msg, salt uint16) (string, error) {
+	if len(m.Question) == 1 && len(m.Extra) == 0 && len(m.Answer) == 0 && len(m.Ns) == 0 &&
+		m.Opcode == dns.OpcodeQuery && m.Rcode == dns.RcodeSuccess && !m.Response && !m.Authoritative &&
+		!m.Truncated && !m.RecursionAvailable && !m.Zero && !m.AuthenticatedData && !m.CheckingDisabled {
+		return simpleQueryKey(m.Question[0], m.RecursionDesired, salt)
+	}
 	wireMsg, err := m.Pack()
 	if err != nil {
 		return "", err
@@ -175,6 +180,23 @@ func GetMsgKey(m *dns.Msg, salt uint16) (string, error) {
 	wireMsg[0] = byte(salt >> 8)
 	wireMsg[1] = byte(salt)
 	return utils.BytesToStringUnsafe(wireMsg), nil
+}
+
+func simpleQueryKey(q dns.Question, recursive bool, salt uint16) (string, error) {
+	const headerSize = 12
+	wire := make([]byte, headerSize+len(q.Name)+1+4)
+	binary.BigEndian.PutUint16(wire, salt)
+	if recursive {
+		wire[2] = 1
+	}
+	binary.BigEndian.PutUint16(wire[4:], 1)
+	off, err := dns.PackDomainName(q.Name, wire, headerSize, nil, false)
+	if err != nil {
+		return "", err
+	}
+	binary.BigEndian.PutUint16(wire[off:], q.Qtype)
+	binary.BigEndian.PutUint16(wire[off+2:], q.Qclass)
+	return utils.BytesToStringUnsafe(wire[:off+4]), nil
 }
 
 // GetMsgKeyWithBytesSalt unpacks m and appends salt to the string.

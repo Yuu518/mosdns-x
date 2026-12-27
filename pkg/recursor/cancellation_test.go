@@ -53,6 +53,54 @@ func resolveAsync(ctx context.Context, r *Resolver, name string) <-chan error {
 	return done
 }
 
+func TestSharedResponseIsolation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const name = "www.example.com."
+		r, ex := blockingResolver(t, name)
+		var replies [2]*dns.Msg
+		for i := range replies {
+			go func() {
+				q := query(name, dns.TypeA, i == 1)
+				q.Id = uint16(i)
+				resp, err := r.Resolve(t.Context(), q)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				replies[i] = resp
+			}()
+		}
+		synctest.Wait()
+		if len(ex.started) != 1 {
+			t.Fatal("queries did not share the exchange")
+		}
+		close(ex.release)
+		synctest.Wait()
+		for i, resp := range replies {
+			if resp == nil || resp.Id != uint16(i) || resp.IsEdns0().Do() != (i == 1) || len(answerOf(resp, dns.TypeA)) == 0 {
+				t.Fatalf("invalid response for waiter %d: %v", i, resp)
+			}
+		}
+		change := func(resp *dns.Msg) {
+			rr := answerOf(resp, dns.TypeA)[0].(*dns.A)
+			rr.Hdr.Ttl = 0
+			rr.A[0] = 0
+		}
+		check := func(resp *dns.Msg) {
+			rr := answerOf(resp, dns.TypeA)[0].(*dns.A)
+			if rr.Hdr.Ttl == 0 || rr.A.String() != "192.0.2.1" {
+				t.Fatal("shared a mutable record with another waiter or cache")
+			}
+		}
+		change(replies[0])
+		check(replies[1])
+		solo := resolve(t, r, query(name, dns.TypeA, false))
+		check(solo)
+		change(solo)
+		check(resolve(t, r, query(name, dns.TypeA, false)))
+	})
+}
+
 func TestSharedCancellation(t *testing.T) {
 	const name = "www.example.com."
 	for _, target := range []string{name, "."} {

@@ -207,11 +207,8 @@ func (f *FallbackNode) primaryContext(ctx context.Context) (context.Context, con
 func (f *FallbackNode) doFallback(parent context.Context, qCtx *query_context.Context, next ExecutableChainNode, fast bool) error {
 	ctx, cancel := context.WithCancel(parent)
 	c := make(chan *parallelECSResult, 2) // buf size is 2, avoid blocking.
-	var primFailed, primDone chan struct{}
 	primaryIndex := 0
 	if fast {
-		primFailed = make(chan struct{}) // will be closed if primary returns an error.
-		primDone = make(chan struct{})
 		primaryIndex = 1
 	}
 	primaryCtx, cancelPrimary := f.primaryContext(ctx)
@@ -241,13 +238,6 @@ func (f *FallbackNode) doFallback(parent context.Context, qCtx *query_context.Co
 		if parent.Err() != context.Canceled || finished.Load() {
 			f.recordPrimary(qCtxP, err)
 		}
-		if fast {
-			if err != nil || qCtxP.R() == nil {
-				close(primFailed)
-			} else {
-				close(primDone)
-			}
-		}
 		c <- &parallelECSResult{
 			qCtx: qCtxP,
 			err:  err,
@@ -255,53 +245,7 @@ func (f *FallbackNode) doFallback(parent context.Context, qCtx *query_context.Co
 		}
 	}()
 
-	qCtxS := qCtx.Copy()
-	go func() {
-		var timer *time.Timer
-		if fast {
-			timer = pool.GetTimer(f.fastFallbackDuration)
-			defer pool.ReleaseTimer(timer)
-		}
-		if fast && !f.alwaysStandby { // not always standby, wait here.
-			select {
-			case <-ctx.Done():
-				return
-			case <-primDone: // primary is done, no need to exec this.
-				return
-			case <-primFailed: // primary failed
-			case <-timer.C: // or timed out, exec secondary now.
-			}
-		}
-
-		if ctx.Err() != nil {
-			return
-		}
-		cCtx, cancel := makeDdlCtx(ctx, defaultParallelTimeout)
-		defer cancel()
-		err := f.doSecondary(cCtx, qCtxS)
-		res := &parallelECSResult{
-			qCtx: qCtxS,
-			err:  err,
-			from: primaryIndex + 1,
-		}
-
-		if fast && f.alwaysStandby { // always standby
-			select {
-			case <-ctx.Done():
-				return
-			case <-primDone:
-				return
-			case <-primFailed: // only send secondary result when primary is failed.
-				c <- res
-			case <-timer.C: // or timeout.
-				c <- res
-			}
-		} else {
-			c <- res // not always standby, send the result asap.
-		}
-	}()
-
-	err := asyncWait(ctx, qCtx, f.logger, c, 2)
+	err := f.waitFallback(ctx, qCtx, c, fast)
 	cancel()
 	if err != nil {
 		return err
@@ -309,6 +253,61 @@ func (f *FallbackNode) doFallback(parent context.Context, qCtx *query_context.Co
 	return ExecChainNode(parent, qCtx, next)
 }
 
-func (f *FallbackNode) doSecondary(ctx context.Context, qCtx *query_context.Context) (err error) {
-	return ExecChainNode(ctx, qCtx, f.secondary)
+func (f *FallbackNode) waitFallback(ctx context.Context, qCtx *query_context.Context, c chan *parallelECSResult, fast bool) error {
+	if !fast {
+		f.startSecondary(ctx, qCtx, c, 1)
+		return asyncWait(ctx, qCtx, f.logger, c, 2)
+	}
+
+	timer := pool.GetTimer(f.fastFallbackDuration)
+	defer pool.ReleaseTimer(timer)
+	const fastSecondary = 2
+	if f.alwaysStandby {
+		f.startSecondary(ctx, qCtx, c, fastSecondary)
+	}
+
+	var primary, standby *parallelECSResult
+wait:
+	for primary == nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case res := <-c:
+			if res.from == fastSecondary {
+				standby = res
+			} else {
+				primary = res
+			}
+		case <-timer.C:
+			break wait
+		}
+	}
+
+	if !f.alwaysStandby && (primary == nil || primary.err != nil || primary.qCtx.R() == nil) {
+		f.startSecondary(ctx, qCtx, c, fastSecondary)
+	}
+	total := 2
+	for _, res := range [...]*parallelECSResult{primary, standby} {
+		if res == nil {
+			continue
+		}
+		if ok, err := res.accept(ctx, qCtx, f.logger); ok || err != nil {
+			return err
+		}
+		total--
+	}
+	return asyncWait(ctx, qCtx, f.logger, c, total)
+}
+
+func (f *FallbackNode) startSecondary(ctx context.Context, qCtx *query_context.Context, c chan<- *parallelECSResult, from int) {
+	if ctx.Err() != nil {
+		return
+	}
+	qCtxS := qCtx.Copy()
+	go func() {
+		cCtx, cancel := makeDdlCtx(ctx, defaultParallelTimeout)
+		defer cancel()
+		err := ExecChainNode(cCtx, qCtxS, f.secondary)
+		c <- &parallelECSResult{qCtx: qCtxS, err: err, from: from}
+	}()
 }

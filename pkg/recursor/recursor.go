@@ -268,11 +268,7 @@ type reqShared struct {
 }
 
 func newReqShared() *reqShared {
-	sh := &reqShared{
-		vbudget:   dnssec.NewBudget(validationBudget),
-		dpTargets: make(map[string]int),
-		keyFetch:  make(map[string]chan struct{}),
-	}
+	sh := &reqShared{vbudget: dnssec.NewBudget(validationBudget)}
 	sh.budget.Store(queryBudget)
 	return sh
 }
@@ -299,6 +295,9 @@ func (sh *reqShared) reserveTargets(zone string, n int) int {
 	n = min(n, maxTargets-sh.targets, maxDPTargets-sh.dpTargets[zone])
 	if n <= 0 {
 		return 0
+	}
+	if sh.dpTargets == nil {
+		sh.dpTargets = make(map[string]int)
 	}
 	sh.targets += n
 	sh.dpTargets[zone] += n
@@ -345,7 +344,6 @@ func newReqState(validate bool, ecs *dns.EDNS0_SUBNET, avoid map[netip.Addr]bool
 func newReqStateShared(sh *reqShared, validate bool, ecs *dns.EDNS0_SUBNET, avoid map[netip.Addr]bool) *reqState {
 	return &reqState{
 		reqShared: sh,
-		stack:     make(map[string]bool),
 		avoid:     avoid,
 		ecs:       ecs,
 		validate:  validate,
@@ -359,6 +357,7 @@ func (st *reqState) fork() *reqState {
 }
 
 type answer struct {
+	shared bool
 	rcode  int
 	answer []dns.RR
 	ns     []dns.RR
@@ -486,6 +485,9 @@ func (r *Resolver) runQuery(ctx context.Context, key string, call *pendingQuery,
 		if r.pending[key] == call {
 			delete(r.pending, key)
 		}
+		if call.answer != nil {
+			call.answer.shared = call.waiters > 1
+		}
 		r.pendingMu.Unlock()
 		close(call.done)
 	}()
@@ -512,20 +514,27 @@ func (r *Resolver) buildResponse(q *dns.Msg, a *answer, validate bool) *dns.Msg 
 	qtype := q.Question[0].Qtype
 	clientOpt := q.IsEdns0()
 	do := clientOpt != nil && clientOpt.Do()
-	keep := func(rr dns.RR) bool {
+	omit := func(rr dns.RR) bool {
 		t := rr.Header().Rrtype
-		return do || !isDNSSECType(t) || t == qtype
+		return isDNSSECType(t) && t != qtype
 	}
-	for _, rr := range a.answer {
-		if keep(rr) {
-			resp.Answer = append(resp.Answer, dns.Copy(rr))
+	section := func(rrs []dns.RR) []dns.RR {
+		if !a.shared {
+			if do {
+				return rrs
+			}
+			return slices.DeleteFunc(rrs, omit)
 		}
-	}
-	for _, rr := range a.ns {
-		if keep(rr) {
-			resp.Ns = append(resp.Ns, dns.Copy(rr))
+		var out []dns.RR
+		for _, rr := range rrs {
+			if do || !omit(rr) {
+				out = append(out, dns.Copy(rr))
+			}
 		}
+		return out
 	}
+	resp.Answer = section(a.answer)
+	resp.Ns = section(a.ns)
 	resp.AuthenticatedData = validate && a.sec == secSecure && (do || q.AuthenticatedData)
 	if clientOpt != nil {
 		opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
@@ -552,7 +561,7 @@ func (r *Resolver) resolveTop(ctx context.Context, name string, qtype uint16, va
 		}
 	}
 	sh := newReqShared()
-	avoid := make(map[netip.Addr]bool)
+	var avoid map[netip.Addr]bool
 	for attempt := 0; ; attempt++ {
 		st := newReqStateShared(sh, validate, ecs, avoid)
 		ch, err := r.resolveChain(ctx, st, name, qtype, true)
@@ -592,7 +601,8 @@ func (r *Resolver) resolveTop(ctx context.Context, name string, qtype uint16, va
 }
 
 func (r *Resolver) purge(ch *chainResult, st *reqState, avoid map[netip.Addr]bool) map[netip.Addr]bool {
-	next := maps.Clone(avoid)
+	next := make(map[netip.Addr]bool, len(avoid))
+	maps.Copy(next, avoid)
 	for _, s := range ch.sets {
 		if sec, _ := s.status(); sec == secBogus {
 			r.cache.delSet(s.name, s.rtype)
@@ -646,7 +656,7 @@ func (r *Resolver) startPrefetch(name string, qtype uint16, ecs *dns.EDNS0_SUBNE
 		ctx, cancel := context.WithTimeout(r.ctx, sharedTimeout)
 		defer cancel()
 		st := newReqState(false, ecs, nil)
-		st.stack[setKey(name, qtype)] = true
+		st.stack = map[string]bool{setKey(name, qtype): true}
 		if _, err := r.iterate(ctx, st, name, qtype, ecs != nil); err != nil {
 			r.logger.Debug("prefetch failed", zap.String("name", name), zap.Uint16("qtype", qtype), zap.Error(err))
 		}

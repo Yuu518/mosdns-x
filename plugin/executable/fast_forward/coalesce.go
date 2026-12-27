@@ -130,7 +130,7 @@ func (f *fastForward) joinQuery(key string, qCtx *query_context.Context, deadlin
 	}
 	f.mu.Unlock()
 	if !joined {
-		sharedQuery := qCtx.Copy()
+		sharedQuery := qCtx.CopyQuery()
 		cloneOptionData(sharedQuery.Q())
 		go f.runQuery(shared, key, call, sharedQuery)
 	}

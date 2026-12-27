@@ -103,6 +103,55 @@ type conditionMatcher struct {
 	expr       *govaluate.EvaluableExpression
 	matchers   map[string]Matcher
 	paramsPool sync.Pool
+	simple     *simpleCondition
+}
+
+type simpleCondition struct {
+	terms             []Matcher
+	shortCircuitValue bool
+	negate            bool
+}
+
+func compileSimpleCondition(tokens []govaluate.ExpressionToken, matchers map[string]Matcher) *simpleCondition {
+	not := len(tokens) == 2 && tokens[0].Kind == govaluate.PREFIX && tokens[0].Value == "!"
+	if not {
+		tokens = tokens[1:]
+	}
+	if len(tokens)%2 == 0 {
+		return nil
+	}
+	terms := make([]Matcher, 0, len(tokens)/2+1)
+	for i, token := range tokens {
+		if i%2 == 1 {
+			if token.Kind != govaluate.LOGICALOP || token.Value != tokens[1].Value || (token.Value != "&&" && token.Value != "||") {
+				return nil
+			}
+			continue
+		}
+		if token.Kind != govaluate.VARIABLE {
+			return nil
+		}
+		terms = append(terms, matchers[token.Value.(string)])
+	}
+	return &simpleCondition{terms: terms, shortCircuitValue: len(tokens) > 1 && tokens[1].Value == "||", negate: not}
+}
+
+func (s *simpleCondition) match(ctx context.Context, qCtx *query_context.Context) (bool, error) {
+	var matched bool
+	for _, term := range s.terms {
+		ok, err := term.Match(ctx, qCtx)
+		if err != nil {
+			return false, err
+		}
+		matched = ok
+		if matched == s.shortCircuitValue {
+			break
+		}
+	}
+	if s.negate {
+		matched = !matched
+	}
+	return matched, nil
 }
 
 func newConditionMatcher(lg *zap.Logger, s string, matchers map[string]Matcher) (*conditionMatcher, error) {
@@ -136,6 +185,7 @@ func newConditionMatcher(lg *zap.Logger, s string, matchers map[string]Matcher) 
 		return nil, fmt.Errorf("invalid param, %w", err)
 	}
 
+	cm.simple = compileSimpleCondition(expr.Tokens(), cm.matchers)
 	return cm, nil
 }
 
@@ -173,12 +223,16 @@ func (e *exprParams) makeResultZapFields(res bool) []zap.Field {
 }
 
 func (m *conditionMatcher) Match(ctx context.Context, qCtx *query_context.Context) (bool, error) {
+	debug := m.lg.Core().Enabled(zap.DebugLevel)
+	if !debug && m.simple != nil {
+		return m.simple.match(ctx, qCtx)
+	}
 	params, ok := m.paramsPool.Get().(*exprParams)
 	if !ok {
 		params = &exprParams{matchers: m.matchers}
 	}
 	params.ctx, params.qCtx = ctx, qCtx
-	if !m.lg.Core().Enabled(zap.DebugLevel) {
+	if !debug {
 		params.results = nil
 	} else if params.results == nil {
 		params.results = make(map[string]bool, len(m.matchers))

@@ -339,6 +339,9 @@ func (r *Resolver) prefetchKey(ctx context.Context, st *reqState, zone string) {
 		st.mu.Unlock()
 		return
 	}
+	if st.keyFetch == nil {
+		st.keyFetch = make(map[string]chan struct{})
+	}
 	done := make(chan struct{})
 	st.keyFetch[zone] = done
 	st.mu.Unlock()

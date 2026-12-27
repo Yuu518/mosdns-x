@@ -36,6 +36,27 @@ func TestBasicResolution(t *testing.T) {
 	}
 }
 
+func TestCachedLookupState(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver()
+	const name = "www.example.com."
+	resolve(t, r, query(name, dns.TypeA, true))
+	st := newReqState(true, nil, nil)
+	if _, err := r.lookup(t.Context(), st, name, dns.TypeA, false); err != nil {
+		t.Fatal(err)
+	}
+	if st.stack != nil || st.dpTargets != nil || st.keyFetch != nil || st.avoid != nil {
+		t.Fatal("cache hit initialized unused maps")
+	}
+	st.stack = map[string]bool{setKey(name, dns.TypeA): true}
+	if _, err := r.lookup(t.Context(), st, name, dns.TypeA, false); err != errLoop {
+		t.Fatalf("cached lookup bypassed loop check: %v", err)
+	}
+	if got := st.reserveTargets(name, maxDPTargets+1); got != maxDPTargets || st.reserveTargets(name, 1) != 0 {
+		t.Fatalf("unexpected target limit: %d", got)
+	}
+}
+
 func TestQueryNotModified(t *testing.T) {
 	e := newTestEnv(t)
 	r := e.resolver()

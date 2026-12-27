@@ -88,12 +88,13 @@ func (r *Resolver) lookup(ctx context.Context, st *reqState, name string, qtype 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	key := setKey(name, qtype)
-	if st.stack[key] {
-		return nil, errLoop
+	var key string
+	if st.stack != nil {
+		key = setKey(name, qtype)
+		if st.stack[key] {
+			return nil, errLoop
+		}
 	}
-	st.stack[key] = true
-	defer delete(st.stack, key)
 
 	useECS := withECS && st.ecs != nil
 	if res := r.fromCache(name, qtype, useECS); res != nil {
@@ -113,6 +114,12 @@ func (r *Resolver) lookup(ctx context.Context, st *reqState, name string, qtype 
 			return &lookupResult{neg: n}, nil
 		}
 	}
+	if st.stack == nil {
+		st.stack = make(map[string]bool)
+		key = setKey(name, qtype)
+	}
+	st.stack[key] = true
+	defer delete(st.stack, key)
 	return r.iterate(ctx, st, name, qtype, useECS)
 }
 

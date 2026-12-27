@@ -211,14 +211,23 @@ func (ctx *Context) Copy() *Context {
 	return newCtx
 }
 
-// CopyTo deep copies this Context to d.
-func (ctx *Context) CopyTo(d *Context) *Context {
+func (ctx *Context) CopyQuery() *Context {
+	d := new(Context)
+	ctx.copyQueryTo(d)
+	return d
+}
+
+func (ctx *Context) copyQueryTo(d *Context) {
 	d.startTime = ctx.startTime
 	d.q = ctx.q.Copy()
 	d.originalQuery = ctx.originalQuery
 	d.reqMeta = ctx.reqMeta
 	d.id = ctx.id
+}
 
+// CopyTo deep copies this Context to d.
+func (ctx *Context) CopyTo(d *Context) *Context {
+	ctx.copyQueryTo(d)
 	if r := ctx.r; r != nil {
 		d.r = r.Copy()
 	}

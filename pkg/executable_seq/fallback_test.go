@@ -27,6 +27,8 @@ import (
 
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/pmkol/mosdns-x/pkg/query_context"
 )
@@ -66,6 +68,39 @@ func startFallback(t *testing.T, f *FallbackNode, next ExecutableChainNode) (con
 	done := make(chan error, 1)
 	go func() { done <- f.Exec(ctx, query_context.NewContext(new(dns.Msg), nil), next) }()
 	return ctx, cancel, done
+}
+
+func TestFallbackStartsBeforeWarningCompletes(t *testing.T) {
+	block := make(chan struct{})
+	logging := make(chan struct{})
+	core, _ := observer.New(zap.WarnLevel)
+	logger := zap.New(core, zap.Hooks(func(zapcore.Entry) error {
+		close(logging)
+		<-block
+		return nil
+	}))
+	secondary := &waitingNode{started: make(chan context.Context, 1), release: make(chan struct{})}
+	close(secondary.release)
+	f := &FallbackNode{
+		primary:   WrapExecutable(&DummyExecutable{WantErr: errors.New("failed")}),
+		secondary: secondary, logger: logger, fastFallbackDuration: time.Second,
+	}
+	ctx, _, done := startFallback(t, f, nil)
+	select {
+	case <-logging:
+	case <-ctx.Done():
+		close(block)
+		t.Fatal("primary did not fail")
+	}
+	select {
+	case <-secondary.started:
+	case <-ctx.Done():
+		t.Error("logging delayed the secondary")
+	}
+	close(block)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestFallbackCancellation(t *testing.T) {

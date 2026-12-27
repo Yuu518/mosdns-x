@@ -33,6 +33,27 @@ func newTestCache(t testing.TB, lazyTTL int) *cachePlugin {
 	return c
 }
 
+func TestCachedResponseBufferIsolation(t *testing.T) {
+	for _, compress := range []bool{false, true} {
+		c := newTestCache(t, 0)
+		c.args.CompressResp = compress
+		q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+		r := dnsutils.GenEmptyReply(q, dns.RcodeSuccess)
+		r.Id = 123
+		if err := c.tryStoreMsg("first", r); err != nil {
+			t.Fatal(err)
+		}
+		r.Id = 456
+		if err := c.tryStoreMsg("second", r); err != nil {
+			t.Fatal(err)
+		}
+		got, lazy, err := c.lookupCache("first")
+		if err != nil || lazy || got == nil || got.Id != 123 {
+			t.Fatalf("compressed=%v, got %v, lazy=%v, err=%v", compress, got, lazy, err)
+		}
+	}
+}
+
 func TestCacheMissDownstreamError(t *testing.T) {
 	c := newTestCache(t, 0)
 	q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
@@ -260,6 +281,27 @@ func TestSOATTLWithShorterAdditionalRecord(t *testing.T) {
 				t.Fatalf("unexpected response after additional record expired: %v, lazy=%v, err=%v", got, lazy, err)
 			}
 		})
+	}
+}
+
+func TestAgePositiveResponse(t *testing.T) {
+	c := newTestCache(t, 3600)
+	q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+	r := new(dns.Msg).SetReply(q)
+	r.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Rrtype: dns.TypeA, Ttl: 60}}}
+	r.Ns = []dns.RR{&dns.NS{Hdr: dns.RR_Header{Rrtype: dns.TypeNS, Ttl: 20}}}
+	r.Extra = []dns.RR{&dns.A{Hdr: dns.RR_Header{Rrtype: dns.TypeA, Ttl: 5}}}
+	r.SetEdns0(1232, true)
+	got := r.Copy()
+	if !c.ageResponse(got, 5*time.Second-time.Nanosecond) || got.Answer[0].Header().Ttl != 56 || got.Ns[0].Header().Ttl != 16 || got.Extra[0].Header().Ttl != 1 || !got.IsEdns0().Do() {
+		t.Fatalf("bad remaining TTL: %v", got)
+	}
+	if c.ageResponse(r.Copy(), 5*time.Second) || c.ageResponse(r.Copy(), (1<<32)*time.Second) {
+		t.Fatal("expired record treated as fresh")
+	}
+	r.Answer[0].Header().Ttl = 0
+	if c.ageResponse(r, 0) {
+		t.Fatal("zero TTL treated as fresh")
 	}
 }
 

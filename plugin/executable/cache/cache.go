@@ -22,6 +22,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -230,6 +231,25 @@ func responseTTL(r *dns.Msg) (time.Duration, *dns.SOA) {
 	return time.Duration(ttl) * time.Second, nil
 }
 
+func (c *cachePlugin) ageResponse(r *dns.Msg, age time.Duration) bool {
+	delta := uint32(min(age/time.Second, math.MaxUint32))
+	if len(r.Answer) > 0 && r.Answer[0].Header().Rrtype != dns.TypeOPT {
+		return !dnsutils.SubtractTTL(r, delta)
+	}
+	ttl, soa := responseTTL(r)
+	if ttl == 0 && len(r.Answer) == 0 && len(r.Ns) == 0 && c.args.LazyCacheTTL > 0 {
+		ttl = defaultEmptyAnswerTTL
+	}
+	if age >= ttl {
+		return false
+	}
+	if soa != nil {
+		soa.Hdr.Ttl = min(soa.Hdr.Ttl, soa.Minttl)
+	}
+	dnsutils.SubtractTTL(r, delta)
+	return true
+}
+
 // lookupCache returns the cached response. The ttl of returned msg will be changed properly.
 // Remember, caller must change the msg id.
 func (c *cachePlugin) lookupCache(msgKey string) (r *dns.Msg, lazyHit bool, err error) {
@@ -262,18 +282,9 @@ func (c *cachePlugin) lookupCache(msgKey string) (r *dns.Msg, lazyHit bool, err 
 			return nil, false, fmt.Errorf("failed to unpack cached data, %w", err)
 		}
 
-		msgTTL, soa := responseTTL(r)
-		if msgTTL == 0 && len(r.Answer) == 0 && len(r.Ns) == 0 && c.args.LazyCacheTTL > 0 {
-			msgTTL = defaultEmptyAnswerTTL
-		}
-
 		// not expired
 		age := max(now.Sub(storedTime), 0)
-		if age < msgTTL {
-			if soa != nil {
-				soa.Hdr.Ttl = min(soa.Hdr.Ttl, soa.Minttl)
-			}
-			dnsutils.SubtractTTL(r, uint32(age/time.Second))
+		if c.ageResponse(r, age) {
 			return r, false, nil
 		}
 
@@ -350,10 +361,11 @@ func (c *cachePlugin) tryStoreMsg(key string, r *dns.Msg) error {
 		}
 	}
 
-	v, err := r.Pack()
+	v, buf, err := pool.PackBuffer(r)
 	if err != nil {
 		return fmt.Errorf("failed to pack response msg, %w", err)
 	}
+	defer buf.Release()
 
 	if c.args.CompressResp {
 		compressBuf := pool.GetBuf(snappy.MaxEncodedLen(len(v)))
