@@ -64,9 +64,9 @@ func ExchangeParallel(ctx context.Context, qCtx *query_context.Context, upstream
 	}
 
 	c := make(chan *parallelResult, t) // use buf chan to avoid blocking.
-	qCopy := q.Copy()                  // qCtx is not safe for concurrent use.
 	for _, u := range upstreams {
 		u := u
+		qCopy := q.Copy() // qCtx is not safe for concurrent use.
 		go func() {
 			r, err := u.Exchange(ctx, qCopy)
 			c <- &parallelResult{

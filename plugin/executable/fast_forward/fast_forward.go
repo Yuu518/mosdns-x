@@ -26,9 +26,11 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/pmkol/mosdns-x/coremain"
 	"github.com/pmkol/mosdns-x/pkg/bundled_upstream"
@@ -52,6 +54,13 @@ type fastForward struct {
 
 	upstreamWrappers []bundled_upstream.Upstream
 	upstreamsCloser  []io.Closer
+
+	mu      sync.Mutex
+	pending map[string]*pendingQuery
+
+	upstreamTotal  prometheus.Counter
+	coalescedTotal prometheus.Counter
+	waiters        prometheus.Gauge
 }
 
 type Args struct {
@@ -87,8 +96,21 @@ func newFastForward(bp *coremain.BP, args *Args) (*fastForward, error) {
 	}
 
 	f := &fastForward{
-		BP:   bp,
-		args: args,
+		BP:      bp,
+		args:    args,
+		pending: make(map[string]*pendingQuery),
+		upstreamTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "upstream_query_total",
+			Help: "The total number of queries dispatched to individual upstreams",
+		}),
+		coalescedTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "coalesced_total",
+			Help: "The total number of queries that joined an in-flight query",
+		}),
+		waiters: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "coalesced_waiters",
+			Help: "The number of additional callers waiting for an in-flight query",
+		}),
 	}
 
 	// rootCAs
@@ -152,7 +174,14 @@ func newFastForward(bp *coremain.BP, args *Args) (*fastForward, error) {
 		f.upstreamsCloser = append(f.upstreamsCloser, u)
 	}
 
+	if bp.M() != nil {
+		f.registerMetrics(bp.GetMetricsReg())
+	}
 	return f, nil
+}
+
+func (f *fastForward) registerMetrics(reg prometheus.Registerer) {
+	reg.MustRegister(f.upstreamTotal, f.coalescedTotal, f.waiters)
 }
 
 type upstreamWrapper struct {
@@ -187,7 +216,7 @@ func (f *fastForward) Exec(ctx context.Context, qCtx *query_context.Context, nex
 
 func (f *fastForward) exec(ctx context.Context, qCtx *query_context.Context) (err error) {
 	qCtx.Q().Compress = true
-	r, err := bundled_upstream.ExchangeParallel(ctx, qCtx, f.upstreamWrappers, f.L())
+	r, err := f.exchange(ctx, qCtx)
 	if err != nil {
 		return err
 	}
@@ -196,6 +225,7 @@ func (f *fastForward) exec(ctx context.Context, qCtx *query_context.Context) (er
 }
 
 func (f *fastForward) Close() error {
+	f.closePending()
 	for _, u := range f.upstreamsCloser {
 		u.Close()
 	}

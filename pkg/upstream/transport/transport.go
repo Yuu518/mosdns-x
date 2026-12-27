@@ -229,6 +229,9 @@ func (t *Transport) exchangeWithoutConnReuse(ctx context.Context, m *dns.Msg) (*
 	}
 	defer conn.Close()
 
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+
 	conn.SetDeadline(getContextDeadline(ctx, defaultNoConnReuseQueryTimeout))
 
 	_, err = t.opts.WriteFunc(conn, m)
