@@ -99,6 +99,68 @@ func assertInt(t testing.TB, want, got int) {
 	}
 }
 
+func TestDomainSetSharedLeaves(t *testing.T) {
+	m := NewSubDomainMatcher[struct{}]()
+	for _, name := range []string{"org", "com", "org"} {
+		if err := m.Add(name, struct{}{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	leaf := m.root.getChild("org")
+	if leaf == nil || m.root.getChild("com") != leaf {
+		t.Fatal("expected a shared leaf")
+	}
+	if err := m.Add("example.com", struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	com := m.root.getChild("com")
+	if com == leaf || !com.hasValue() || com.getChild("example") != leaf || leaf.children != nil {
+		t.Fatal("adding a child changed a shared leaf")
+	}
+	assertInt(t, 3, m.Len())
+}
+
+func TestDomainSetOverlappingRules(t *testing.T) {
+	m := NewSubDomainMatcher[struct{}]()
+	for _, name := range []string{"a.test", "b.test", "deep.a.test", "a.test.", "other.deep.a.test", "sibling.a.test", "TEST", "."} {
+		if err := m.Add(name, struct{}{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertInt(t, 6, m.Len())
+	for _, name := range []string{"a.test", "B.TEST.", "deep.a.test", "other.deep.a.test", "www.sibling.a.test", "miss.test"} {
+		if _, ok := m.Match(name); !ok {
+			t.Errorf("missing %q", name)
+		}
+	}
+	for _, name := range []string{"contest", "a.test.net", "", "."} {
+		if _, ok := m.Match(name); ok {
+			t.Errorf("unexpected match for %q", name)
+		}
+	}
+}
+
+func TestMixMatcherPriority(t *testing.T) {
+	m := NewMixMatcher[string]()
+	for _, rule := range []string{"keyword:example", "regexp:^www", "domain:example.com", "domain:deep.example.com", "full:www.deep.example.com"} {
+		if err := m.Add(rule, rule); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]string{
+		"WWW.Deep.Example.COM.": "full:www.deep.example.com",
+		"x.deep.example.com":    "domain:deep.example.com",
+		"www.example.com":       "domain:example.com",
+		"WWW.EXAMPLE.NET.":      "regexp:^www",
+		"x.example.net":         "keyword:example",
+		"other.test":            "",
+	} {
+		if v, ok := m.Match(name); v != want || ok != (want != "") {
+			t.Errorf("%q: got (%q, %v), want %q", name, v, ok, want)
+		}
+	}
+}
+
 func Test_FullMatcher(t *testing.T) {
 	m := NewFullMatcher[any]()
 	assert := assertFunc[any](t, m)

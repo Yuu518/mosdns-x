@@ -91,13 +91,11 @@ func (n *labelNode[T]) hasValue() bool {
 	return n.hasV
 }
 
-func (n *labelNode[T]) newChild(key string) *labelNode[T] {
+func (n *labelNode[T]) setChild(key string, child *labelNode[T]) {
 	if n.children == nil {
 		n.children = make(map[string]*labelNode[T])
 	}
-	node := new(labelNode[T])
-	n.children[key] = node
-	return node
+	n.children[key] = child
 }
 
 func (n *labelNode[T]) getChild(key string) *labelNode[T] {

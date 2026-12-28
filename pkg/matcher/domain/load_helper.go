@@ -26,7 +26,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"sync"
+	"sync/atomic"
 
 	"google.golang.org/protobuf/proto"
 
@@ -82,8 +82,21 @@ func (m *MatcherGroup[T]) Close() error {
 }
 
 func (m *MatcherGroup[T]) Match(s string) (v T, ok bool) {
+	var normalized string
+	var ready bool
 	for _, sub := range m.g {
-		v, ok = sub.Match(s)
+		if d, dynamic := sub.(*DynamicMatcher[T]); dynamic {
+			sub = d.current.Load().matcher
+		}
+		if mix, isMix := sub.(*MixMatcher[T]); isMix {
+			if !ready {
+				normalized = NormalizeDomain(s)
+				ready = true
+			}
+			v, ok = mix.matchNormalized(normalized)
+		} else {
+			v, ok = sub.Match(s)
+		}
 		if ok {
 			return v, true
 		}
@@ -155,8 +168,7 @@ func BatchLoadDomainProvider(
 	dm *data_provider.DataManager,
 ) (*MatcherGroup[struct{}], error) {
 	mg := new(MatcherGroup[struct{}])
-	staticMatcher := NewDomainMixMatcher()
-	mg.Append(staticMatcher)
+	var staticMatcher *MixMatcher[struct{}]
 	for _, s := range e {
 		if strings.HasPrefix(s, "provider:") {
 			providerTag := strings.TrimPrefix(s, "provider:")
@@ -184,19 +196,28 @@ func BatchLoadDomainProvider(
 				provider.DeleteListener(m)
 			})
 		} else {
+			if staticMatcher == nil {
+				staticMatcher = NewDomainMixMatcher()
+			}
 			err := Load[struct{}](staticMatcher, s, nil)
 			if err != nil {
 				return nil, fmt.Errorf("failed to load data %s: %w", s, err)
 			}
 		}
 	}
+	if staticMatcher != nil {
+		mg.g = append([]Matcher[struct{}]{staticMatcher}, mg.g...)
+	}
 	return mg, nil
+}
+
+type matcherSnapshot[T any] struct {
+	matcher Matcher[T]
 }
 
 type DynamicMatcher[T any] struct {
 	parserFunc func(b []byte) (Matcher[T], error)
-	l          sync.RWMutex
-	m          Matcher[T]
+	current    atomic.Pointer[matcherSnapshot[T]]
 }
 
 func NewDynamicMatcher[T any](parserFunc func(b []byte) (Matcher[T], error)) *DynamicMatcher[T] {
@@ -204,17 +225,11 @@ func NewDynamicMatcher[T any](parserFunc func(b []byte) (Matcher[T], error)) *Dy
 }
 
 func (d *DynamicMatcher[T]) Match(s string) (v T, ok bool) {
-	d.l.RLock()
-	m := d.m
-	d.l.RUnlock()
-	return m.Match(s)
+	return d.current.Load().matcher.Match(s)
 }
 
 func (d *DynamicMatcher[T]) Len() int {
-	d.l.RLock()
-	m := d.m
-	d.l.RUnlock()
-	return m.Len()
+	return d.current.Load().matcher.Len()
 }
 
 func (d *DynamicMatcher[T]) Update(b []byte) error {
@@ -222,9 +237,7 @@ func (d *DynamicMatcher[T]) Update(b []byte) error {
 	if err != nil {
 		return err
 	}
-	d.l.Lock()
-	d.m = m
-	d.l.Unlock()
+	d.current.Store(&matcherSnapshot[T]{matcher: m})
 	return nil
 }
 

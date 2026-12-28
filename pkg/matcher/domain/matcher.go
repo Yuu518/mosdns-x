@@ -37,14 +37,23 @@ var (
 
 type SubDomainMatcher[T any] struct {
 	root *labelNode[T]
+	leaf *labelNode[T]
 }
 
 func NewSubDomainMatcher[T any]() *SubDomainMatcher[T] {
-	return &SubDomainMatcher[T]{root: new(labelNode[T])}
+	m := &SubDomainMatcher[T]{root: new(labelNode[T])}
+	var zero T
+	if _, ok := any(zero).(struct{}); ok {
+		m.leaf = &labelNode[T]{hasV: true}
+	}
+	return m
 }
 
 func (m *SubDomainMatcher[T]) Match(s string) (T, bool) {
-	s = NormalizeDomain(s)
+	return m.matchNormalized(NormalizeDomain(s))
+}
+
+func (m *SubDomainMatcher[T]) matchNormalized(s string) (T, bool) {
 	ds := NewReverseDomainScanner(s)
 	currentNode := m.root
 	var v T
@@ -53,6 +62,9 @@ func (m *SubDomainMatcher[T]) Match(s string) (T, bool) {
 		label := ds.NextLabel()
 		if nextNode := currentNode.getChild(label); nextNode != nil {
 			if nextNode.hasValue() {
+				if m.leaf != nil {
+					return nextNode.getValue()
+				}
 				v, ok = nextNode.getValue()
 			}
 			currentNode = nextNode
@@ -73,11 +85,22 @@ func (m *SubDomainMatcher[T]) Add(s string, v T) error {
 	currentNode := m.root
 	for ds.Scan() {
 		label := ds.NextLabel()
-		if child := currentNode.getChild(label); child != nil {
-			currentNode = child
-		} else {
-			currentNode = currentNode.newChild(label)
+		child := currentNode.getChild(label)
+		if child == nil {
+			if m.leaf != nil && ds.p <= 0 {
+				currentNode.setChild(label, m.leaf)
+				return nil
+			}
+			child = new(labelNode[T])
+			currentNode.setChild(label, child)
+		} else if child == m.leaf {
+			if ds.p <= 0 {
+				return nil
+			}
+			child = &labelNode[T]{hasV: true}
+			currentNode.setChild(label, child)
 		}
+		currentNode = child
 	}
 	currentNode.storeValue(v)
 	return nil
@@ -127,7 +150,10 @@ func (m *KeywordMatcher[T]) Add(keyword string, v T) error {
 }
 
 func (m *KeywordMatcher[T]) Match(s string) (v T, ok bool) {
-	s = NormalizeDomain(s)
+	return m.matchNormalized(NormalizeDomain(s))
+}
+
+func (m *KeywordMatcher[T]) matchNormalized(s string) (v T, ok bool) {
 	for k, v := range m.kws {
 		if strings.Contains(s, k) {
 			return v, true
@@ -173,7 +199,10 @@ func (m *RegexMatcher[T]) Add(expr string, v T) error {
 }
 
 func (m *RegexMatcher[T]) Match(s string) (v T, ok bool) {
-	s = NormalizeDomain(s)
+	return m.matchNormalized(NormalizeDomain(s))
+}
+
+func (m *RegexMatcher[T]) matchNormalized(s string) (v T, ok bool) {
 	for _, e := range m.regs {
 		if e.reg.MatchString(s) {
 			return e.v, true
@@ -248,10 +277,27 @@ func (m *MixMatcher[T]) Add(s string, v T) error {
 }
 
 func (m *MixMatcher[T]) Match(s string) (v T, ok bool) {
-	for _, matcher := range [...]Matcher[T]{m.full, m.domain, m.regex, m.keyword} {
-		if v, ok = matcher.Match(s); ok {
-			return v, true
+	return m.matchNormalized(NormalizeDomain(s))
+}
+
+func (m *MixMatcher[T]) matchNormalized(s string) (v T, ok bool) {
+	if len(m.full.m) != 0 {
+		if v, ok = m.full.m[s]; ok {
+			return
 		}
+	}
+	if m.domain.root.children != nil {
+		if v, ok = m.domain.matchNormalized(s); ok {
+			return
+		}
+	}
+	if len(m.regex.regs) != 0 {
+		if v, ok = m.regex.matchNormalized(s); ok {
+			return
+		}
+	}
+	if len(m.keyword.kws) != 0 {
+		return m.keyword.matchNormalized(s)
 	}
 	return
 }
