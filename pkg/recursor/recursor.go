@@ -219,6 +219,7 @@ func New(opts Opts) (*Resolver, error) {
 		r.local = newLocalRoot(r)
 		r.local.start()
 	}
+	r.startCacheCleanup()
 	return r, nil
 }
 
@@ -347,6 +348,12 @@ func newReqStateShared(sh *reqShared, validate bool, ecs *dns.EDNS0_SUBNET, avoi
 		avoid:     avoid,
 		ecs:       ecs,
 		validate:  validate,
+	}
+}
+
+func (st *reqState) initShared() {
+	if st.reqShared == nil {
+		st.reqShared = newReqShared()
 	}
 }
 
@@ -528,6 +535,9 @@ func (r *Resolver) buildResponse(q *dns.Msg, a *answer, validate bool) *dns.Msg 
 		var out []dns.RR
 		for _, rr := range rrs {
 			if do || !omit(rr) {
+				if out == nil {
+					out = make([]dns.RR, 0, len(rrs))
+				}
 				out = append(out, dns.Copy(rr))
 			}
 		}
@@ -560,10 +570,8 @@ func (r *Resolver) resolveTop(ctx context.Context, name string, qtype uint16, va
 			return &answer{rcode: dns.RcodeServerFailure, sec: secBogus, ede: b.ede, hasEDE: true}, nil
 		}
 	}
-	sh := newReqShared()
-	var avoid map[netip.Addr]bool
+	st := newReqStateShared(nil, validate, ecs, nil)
 	for attempt := 0; ; attempt++ {
-		st := newReqStateShared(sh, validate, ecs, avoid)
 		ch, err := r.resolveChain(ctx, st, name, qtype, true)
 		if err != nil {
 			return nil, err
@@ -579,10 +587,11 @@ func (r *Resolver) resolveTop(ctx context.Context, name string, qtype uint16, va
 			return nil, err
 		}
 		if sec == secBogus {
-			if attempt < maxValRestarts && !sh.exhausted() {
-				next := r.purge(ch, st, avoid)
-				if len(next) > len(avoid) {
-					avoid = next
+			st.initShared()
+			if attempt < maxValRestarts && !st.exhausted() {
+				next := r.purge(ch, st, st.avoid)
+				if len(next) > len(st.avoid) {
+					st = newReqStateShared(st.reqShared, validate, ecs, next)
 					continue
 				}
 			}

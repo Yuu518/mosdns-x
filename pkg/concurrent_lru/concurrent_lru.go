@@ -66,6 +66,18 @@ func (c *ShardedLRU[V]) Clean(f func(key string, v V) (remove bool)) (removed in
 	return removed
 }
 
+func (c *ShardedLRU[V]) TryCleanShard(i int, f func(key string, v V) bool) (removed int) {
+	s := c.l[i]
+	var cursor lru.CleanCursor[string, V]
+	for {
+		n, more := s.tryCleanBatch(&cursor, f)
+		removed += n
+		if !more {
+			return removed
+		}
+	}
+}
+
 func (c *ShardedLRU[V]) Get(key string) (v V, ok bool) {
 	sl := c.getShard(key)
 	v, ok = sl.Get(key)
@@ -80,16 +92,8 @@ func (c *ShardedLRU[V]) Len() int {
 	return sum
 }
 
-func (c *ShardedLRU[V]) shardNum() int {
-	return len(c.l)
-}
-
 func (c *ShardedLRU[V]) getShard(key string) *ConcurrentLRU[string, V] {
-	h := maphash.Hash{}
-	h.SetSeed(c.seed)
-
-	h.WriteString(key)
-	n := h.Sum64() % uint64(c.shardNum())
+	n := maphash.String(c.seed, key) % uint64(len(c.l))
 	return c.l[n]
 }
 
@@ -125,6 +129,14 @@ func (c *ConcurrentLRU[K, V]) Clean(f func(key K, v V) (remove bool)) (removed i
 	defer c.Unlock()
 
 	return c.lru.Clean(f)
+}
+
+func (c *ConcurrentLRU[K, V]) tryCleanBatch(cursor *lru.CleanCursor[K, V], f func(K, V) bool) (int, bool) {
+	if !c.TryLock() {
+		return 0, false
+	}
+	defer c.Unlock()
+	return c.lru.CleanBatch(cursor, 64, f)
 }
 
 func (c *ConcurrentLRU[K, V]) Get(key K) (v V, ok bool) {

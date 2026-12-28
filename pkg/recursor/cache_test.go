@@ -1,0 +1,199 @@
+package recursor
+
+import (
+	"fmt"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+func TestCacheBackgroundCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, err := New(Opts{exchanger: newFakeNet()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		c := r.cache
+		now := time.Now()
+		for _, name := range []string{"expired.", "live."} {
+			end := now.Add(time.Hour)
+			if name == "expired." {
+				end = now.Add(time.Second)
+			}
+			s := &rrset{name: name, rtype: dns.TypeNS, trust: trustAuthority, expire: end}
+			c.putSet(s)
+			c.putParent(s)
+			c.putNeg(&negative{name: name, qtype: dns.TypeA, expire: end})
+			c.putNeg(&negative{name: name, rcode: dns.RcodeNameError, expire: end})
+			c.putKeys(name, &zoneSec{zone: name, expire: end})
+		}
+		c.putBogus("expired.", dns.TypeA, 1)
+		synctest.Wait()
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if c.sets.Len() != 1 || c.parent.Len() != 1 || c.negs.Len() != 2 || c.keys.Len() != 1 || c.bogus.Len() != 0 {
+			t.Fatalf("unexpected sizes: %d %d %d %d %d", c.sets.Len(), c.parent.Len(), c.negs.Len(), c.keys.Len(), c.bogus.Len())
+		}
+		if c.getSet("live.", dns.TypeNS, trustGlue) == nil || c.getParent("live.", dns.TypeNS) == nil ||
+			c.getNX("live.") == nil || c.getKeys("live.") == nil {
+			t.Fatal("live entry removed")
+		}
+	})
+}
+
+func TestCacheCleanupRefresh(t *testing.T) {
+	now := time.Now()
+	c := newCache(defaultCacheSize, func() time.Time { return now })
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 10 {
+			for i := range cacheShards {
+				c.cleanShard(i)
+			}
+		}
+	})
+	for i := range 1000 {
+		name := fmt.Sprintf("%d.example.", i)
+		c.putSet(&rrset{name: name, rtype: dns.TypeA, expire: now})
+		c.putSet(&rrset{name: name, rtype: dns.TypeA, expire: now.Add(time.Hour)})
+	}
+	wg.Wait()
+	if c.sets.Len() != 1000 {
+		t.Fatalf("lost refreshed records: %d", c.sets.Len())
+	}
+}
+
+func TestCacheLookupAfterCleanup(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver()
+	c := r.cache
+	const name = "www.example.com."
+	expire := c.now().Add(time.Hour)
+	s := &rrset{name: name, rtype: dns.TypeA, trust: trustAnswer, expire: expire, ecsOK: true}
+	nodata := &negative{name: name, qtype: dns.TypeA, expire: expire}
+	nx := &negative{name: name, rcode: dns.RcodeNameError, expire: expire}
+	c.putSet(s)
+	c.putNeg(nodata)
+	c.putNeg(nx)
+	if res := r.fromCache(name, dns.TypeA, false); res == nil || res.neg != nx {
+		t.Fatal("NXDOMAIN did not take precedence")
+	}
+	c.putNeg(&negative{name: name, rcode: dns.RcodeNameError, expire: c.now()})
+	for i := range cacheShards {
+		c.cleanShard(i)
+	}
+	if res := r.fromCache(name, dns.TypeA, false); res == nil || res.neg != nodata {
+		t.Fatal("lost NODATA after NXDOMAIN expired")
+	}
+	if res := r.fromCache(name, dns.TypeA, true); res == nil || len(res.sets) != 1 || res.sets[0] != s {
+		t.Fatal("used an ineligible negative entry for ECS")
+	}
+	c.delNeg(nodata)
+	s.setStatus(secBogus, dns.ExtendedErrorCodeDNSBogus)
+	expectBogus(t, resolve(t, r, query(name, dns.TypeA, true)), dns.ExtendedErrorCodeDNSBogus)
+	if c.getSet(name, dns.TypeA, trustAnswer) != nil || r.Stats().UpstreamQueries != 0 {
+		t.Fatal("cached bogus record was not purged locally")
+	}
+}
+
+func TestNSECCleanup(t *testing.T) {
+	now := time.Now()
+	c := newCache(defaultCacheSize, func() time.Time { return now })
+	add := func(name string, end time.Time) {
+		n := &dns.NSEC{Hdr: dns.RR_Header{Name: name}, NextDomain: "z.example."}
+		c.addNSECs("example.", &rrset{expire: end}, []*rrset{{rrs: []dns.RR{n}, expire: end}})
+	}
+	clean := func() {
+		for i := range cacheShards {
+			c.cleanShard(i)
+		}
+	}
+	add("a.example.", now.Add(time.Hour))
+	add("b.example.", now)
+	z := c.nsecZoneFor("b.example.")
+	hasProof := func(name string) bool {
+		n, s := z.prev(name, now)
+		return n != nil && s != nil
+	}
+	z.mu.Lock()
+	clean()
+	z.mu.Unlock()
+	if z.entries[1].set == nil {
+		t.Fatal("busy zone was modified")
+	}
+	clean()
+	if z.entries[1].set != nil || hasProof("c.example.") || !hasProof("a.example.") {
+		t.Fatal("cleanup changed the NSEC proof boundary")
+	}
+	add("b.example.", now.Add(time.Minute))
+	if !hasProof("b.example.") {
+		t.Fatal("refreshed proof unavailable")
+	}
+	now = now.Add(time.Hour)
+	clean()
+	if z.soa != nil || z.entries[0].set != nil || z.entries[1].set != nil || c.nsecZoneFor("b.example.") != z {
+		t.Fatal("expired zone data retained or zone boundary lost")
+	}
+	add("a.example.", now.Add(time.Minute))
+	if hasProof("c.example.") {
+		t.Fatal("expired boundary lost after a partial refresh")
+	}
+}
+
+func TestNSECCompactionClearsReferences(t *testing.T) {
+	now := time.Now()
+	z := &nsecZone{}
+	for i := range maxNSECPerZone {
+		end := now
+		if i == 0 {
+			end = now.Add(time.Hour)
+		}
+		n := &dns.NSEC{Hdr: dns.RR_Header{Name: fmt.Sprintf("%04d.example.", i)}}
+		z.insert(nsecEntry{name: n.Hdr.Name, set: &rrset{expire: end, rrs: []dns.RR{n}}}, now)
+	}
+	z.tryClean(now)
+	tail := z.entries[2:]
+	n := &dns.NSEC{Hdr: dns.RR_Header{Name: "z.example."}}
+	z.insert(nsecEntry{name: n.Hdr.Name, set: &rrset{expire: now.Add(time.Hour), rrs: []dns.RR{n}}}, now)
+	if got, _ := z.prev("z.example.", now); len(z.entries) != 2 || got != n {
+		t.Fatal("live proofs lost during compaction")
+	}
+	for _, e := range tail {
+		if e.name != "" || e.set != nil {
+			t.Fatal("expired proof retained beyond slice length")
+		}
+	}
+}
+
+func TestNSECExpiryAndRefresh(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver()
+	const name = "www.example.com."
+	expectSecureNegative(t, resolve(t, r, query(name, dns.TypeTXT, true)), dns.RcodeSuccess)
+	e.net.reset()
+	e.clock.Advance(299 * time.Second)
+	for i := range cacheShards {
+		r.cache.cleanShard(i)
+	}
+	expectSecureNegative(t, resolve(t, r, query(name, dns.TypeMX, true)), dns.RcodeSuccess)
+	if len(e.net.queries()) != 0 {
+		t.Fatal("live NSEC proof discarded")
+	}
+	e.clock.Advance(time.Second)
+	for i := range cacheShards {
+		r.cache.cleanShard(i)
+	}
+	expectSecureNegative(t, resolve(t, r, query(name, dns.TypeMX, true)), dns.RcodeSuccess)
+	if len(e.net.queries()) == 0 {
+		t.Fatal("expired NSEC proof reused")
+	}
+	e.net.reset()
+	expectSecureNegative(t, resolve(t, r, query(name, dns.TypeTXT, true)), dns.RcodeSuccess)
+	if len(e.net.queries()) != 0 {
+		t.Fatal("refreshed NSEC proof unavailable")
+	}
+}

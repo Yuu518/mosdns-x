@@ -25,6 +25,26 @@ import (
 	"testing"
 )
 
+func TestTryCleanShard(t *testing.T) {
+	c := NewShardedLRU[int](2, 2, nil)
+	c.Add("first", 1)
+	s := c.getShard("first")
+	i := 0
+	if s != c.l[0] {
+		i = 1
+	}
+	remove := func(string, int) bool { return true }
+	s.Lock()
+	n := c.TryCleanShard(i, remove)
+	s.Unlock()
+	if n != 0 || c.Len() != 1 {
+		t.Fatal("cleaned a busy shard")
+	}
+	if c.TryCleanShard(1-i, remove) != 0 || c.TryCleanShard(i, remove) != 1 || c.Len() != 0 {
+		t.Fatal("unexpected shard cleanup")
+	}
+}
+
 func TestConcurrentLRU(t *testing.T) {
 	onEvict := func(key string, v int) {}
 

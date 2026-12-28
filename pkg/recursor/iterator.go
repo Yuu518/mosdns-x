@@ -16,10 +16,7 @@ import (
 	"github.com/pmkol/mosdns-x/pkg/dnsutils"
 )
 
-type chainResult struct {
-	sets []*rrset
-	neg  *negative
-}
+type chainResult = lookupResult
 
 type lookupResult struct {
 	sets []*rrset
@@ -47,9 +44,9 @@ type serverResponse struct {
 }
 
 func (r *Resolver) resolveChain(ctx context.Context, st *reqState, name string, qtype uint16, withECS bool) (*chainResult, error) {
-	ch := &chainResult{}
+	var ch *chainResult
 	cur := name
-	seen := map[string]bool{cur: true}
+	var seen map[string]bool
 	for i := 0; ; i++ {
 		if i > maxCNAMEChain {
 			return nil, errCNAMEChain
@@ -58,14 +55,18 @@ func (r *Resolver) resolveChain(ctx context.Context, st *reqState, name string, 
 		if err != nil {
 			return nil, err
 		}
-		if res.neg != nil {
+		if ch == nil {
+			ch = res
+		} else {
+			ch.sets = append(ch.sets, res.sets...)
 			ch.neg = res.neg
+		}
+		if ch.neg != nil {
 			return ch, nil
 		}
 		next := ""
 		final := false
 		for _, s := range res.sets {
-			ch.sets = append(ch.sets, s)
 			switch {
 			case s.rtype == qtype:
 				final = true
@@ -75,6 +76,9 @@ func (r *Resolver) resolveChain(ctx context.Context, st *reqState, name string, 
 		}
 		if final || next == "" {
 			return ch, nil
+		}
+		if seen == nil {
+			seen = map[string]bool{name: true}
 		}
 		if seen[next] {
 			return nil, errCNAMEChain
@@ -120,6 +124,7 @@ func (r *Resolver) lookup(ctx context.Context, st *reqState, name string, qtype 
 	}
 	st.stack[key] = true
 	defer delete(st.stack, key)
+	st.initShared()
 	return r.iterate(ctx, st, name, qtype, useECS)
 }
 
@@ -171,12 +176,12 @@ func (r *Resolver) synthNegative(name string, qtype uint16) *negative {
 	}
 	used := make(map[*dns.NSEC]*rrset)
 	prev := func(n string) *dns.NSEC {
-		e := z.prev(n, now)
-		if e == nil {
+		proof, set := z.prev(n, now)
+		if proof == nil {
 			return nil
 		}
-		used[e.nsec] = e.set
-		return e.nsec
+		used[proof] = set
+		return proof
 	}
 	rcode, nsecs, ok := dnssec.SynthesizeDenial(name, qtype, prev)
 	if !ok {
@@ -203,10 +208,11 @@ func (r *Resolver) synthNegative(name string, qtype uint16) *negative {
 
 func (r *Resolver) fromCache(name string, qtype uint16, useECS bool) *lookupResult {
 	ok := func(ecsOK bool) bool { return !useECS || ecsOK }
-	if n := r.cache.getNeg(name, qtype); n != nil && ok(n.ecsOK) {
+	k := setKey(name, qtype)
+	if n := r.cache.getNegByKey(name, k); n != nil && ok(n.ecsOK) {
 		return &lookupResult{neg: n}
 	}
-	if s := r.cache.getSet(name, qtype, trustAnswer); s != nil && ok(s.ecsOK) {
+	if s := r.cache.getSetByKey(k, trustAnswer); s != nil && ok(s.ecsOK) {
 		return &lookupResult{sets: []*rrset{s}}
 	}
 	if qtype != dns.TypeCNAME {

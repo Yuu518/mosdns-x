@@ -2,6 +2,7 @@ package recursor
 
 import (
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -51,12 +52,13 @@ const (
 )
 
 const (
-	maxCacheTTL       = 24 * time.Hour
-	maxNegativeTTL    = time.Hour
-	bogusTTL          = 60 * time.Second
-	cacheShards       = 64
-	nsecZonesPerShard = 64
-	maxNSECPerZone    = 1024
+	maxCacheTTL        = 24 * time.Hour
+	maxNegativeTTL     = time.Hour
+	bogusTTL           = 60 * time.Second
+	cacheShards        = 64
+	cacheSweepInterval = 30 * time.Second
+	nsecZonesPerShard  = 64
+	maxNSECPerZone     = 1024
 )
 
 type rrset struct {
@@ -144,7 +146,7 @@ type zoneSec struct {
 }
 
 type nsecEntry struct {
-	nsec *dns.NSEC
+	name string
 	set  *rrset
 }
 
@@ -186,6 +188,42 @@ func newCache(size int, now func() time.Time) *cache {
 	}
 }
 
+func (r *Resolver) startCacheCleanup() {
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		t := time.NewTicker(cacheSweepInterval / cacheShards)
+		defer t.Stop()
+		for i := 0; ; i = (i + 1) % cacheShards {
+			select {
+			case <-r.ctx.Done():
+				return
+			case <-t.C:
+				r.cache.cleanShard(i)
+			}
+		}
+	}()
+}
+
+func (c *cache) cleanShard(i int) {
+	now := c.now()
+	expired := func(_ string, s *rrset) bool { return !now.Before(s.expire) }
+	c.sets.TryCleanShard(i, expired)
+	c.parent.TryCleanShard(i, expired)
+	c.negs.TryCleanShard(i, func(_ string, n *negative) bool { return !now.Before(n.expire) })
+	c.bogus.TryCleanShard(i, func(_ string, b *bogusEntry) bool { return !now.Before(b.expire) })
+	c.keys.TryCleanShard(i, func(_ string, z *zoneSec) bool { return !now.Before(z.expire) })
+
+	zones := make([]*nsecZone, 0, nsecZonesPerShard)
+	c.nsecs.TryCleanShard(i, func(_ string, z *nsecZone) bool {
+		zones = append(zones, z)
+		return false
+	})
+	for _, z := range zones {
+		z.tryClean(now)
+	}
+}
+
 func (c *cache) putParent(s *rrset) {
 	c.parent.Add(setKey(s.name, s.rtype), s)
 }
@@ -204,7 +242,10 @@ func (c *cache) getParent(name string, t uint16) *rrset {
 }
 
 func (c *cache) getNX(name string) *negative {
-	k := nxKey(name)
+	return c.getNegativeEntry(nxKey(name))
+}
+
+func (c *cache) getNegativeEntry(k string) *negative {
 	n, ok := c.negs.Get(k)
 	if !ok {
 		return nil
@@ -233,49 +274,69 @@ func (c *cache) addNSECs(zone string, soa *rrset, sets []*rrset) {
 	for _, s := range sets {
 		for _, rr := range s.rrs {
 			if n, ok := rr.(*dns.NSEC); ok {
-				z.insert(nsecEntry{nsec: n, set: s}, now)
+				z.insert(nsecEntry{name: n.Hdr.Name, set: s}, now)
 			}
+		}
+	}
+}
+
+func (z *nsecZone) tryClean(now time.Time) {
+	if !z.mu.TryLock() {
+		return
+	}
+	defer z.mu.Unlock()
+	if z.soa != nil && !now.Before(z.soa.expire) {
+		z.soa = nil
+	}
+	for i := range z.entries {
+		e := &z.entries[i]
+		if e.set != nil && !now.Before(e.set.expire) {
+			e.set = nil
 		}
 	}
 }
 
 func (z *nsecZone) search(name string) int {
 	return sort.Search(len(z.entries), func(i int) bool {
-		return dnssec.CompareNames(z.entries[i].nsec.Hdr.Name, name) > 0
+		return dnssec.CompareNames(z.entries[i].name, name) > 0
 	}) - 1
 }
 
 func (z *nsecZone) insert(e nsecEntry, now time.Time) {
-	i := z.search(e.nsec.Hdr.Name)
-	if i >= 0 && dnssec.EqualNames(z.entries[i].nsec.Hdr.Name, e.nsec.Hdr.Name) {
+	i := z.search(e.name)
+	if i >= 0 && dnssec.EqualNames(z.entries[i].name, e.name) {
 		z.entries[i] = e
 		return
 	}
 	if len(z.entries) >= maxNSECPerZone {
-		live := z.entries[:0]
-		for _, x := range z.entries {
-			if now.Before(x.set.expire) {
-				live = append(live, x)
-			}
-		}
-		z.entries = live
+		z.entries = slices.DeleteFunc(z.entries, func(x nsecEntry) bool {
+			return x.set == nil || !now.Before(x.set.expire)
+		})
 		if len(z.entries) >= maxNSECPerZone {
-			z.entries = z.entries[1:]
+			z.entries = slices.Delete(z.entries, 0, 1)
 		}
-		i = z.search(e.nsec.Hdr.Name)
+		i = z.search(e.name)
 	}
 	z.entries = append(z.entries, nsecEntry{})
 	copy(z.entries[i+2:], z.entries[i+1:])
 	z.entries[i+1] = e
 }
 
-func (z *nsecZone) prev(name string, now time.Time) *nsecEntry {
+func (z *nsecZone) prev(name string, now time.Time) (*dns.NSEC, *rrset) {
 	i := z.search(name)
-	if i < 0 || !now.Before(z.entries[i].set.expire) {
-		return nil
+	if i < 0 {
+		return nil, nil
 	}
 	e := z.entries[i]
-	return &e
+	if e.set == nil || !now.Before(e.set.expire) {
+		return nil, nil
+	}
+	for j := len(e.set.rrs) - 1; j >= 0; j-- {
+		if n, ok := e.set.rrs[j].(*dns.NSEC); ok && n.Hdr.Name == e.name {
+			return n, e.set
+		}
+	}
+	return nil, nil
 }
 
 func (c *cache) nsecZoneFor(name string) *nsecZone {
@@ -319,7 +380,10 @@ func nxKey(name string) string {
 }
 
 func (c *cache) getSet(name string, t uint16, minTrust trustLevel) *rrset {
-	k := setKey(name, t)
+	return c.getSetByKey(setKey(name, t), minTrust)
+}
+
+func (c *cache) getSetByKey(k string, minTrust trustLevel) *rrset {
 	s, ok := c.sets.Get(k)
 	if !ok {
 		return nil
@@ -347,18 +411,14 @@ func (c *cache) delSet(name string, t uint16) {
 }
 
 func (c *cache) getNeg(name string, t uint16) *negative {
-	for _, k := range []string{nxKey(name), setKey(name, t)} {
-		n, ok := c.negs.Get(k)
-		if !ok {
-			continue
-		}
-		if !c.now().Before(n.expire) {
-			c.negs.Del(k)
-			continue
-		}
+	return c.getNegByKey(name, setKey(name, t))
+}
+
+func (c *cache) getNegByKey(name, k string) *negative {
+	if n := c.getNX(name); n != nil {
 		return n
 	}
-	return nil
+	return c.getNegativeEntry(k)
 }
 
 func (c *cache) putNeg(n *negative) {

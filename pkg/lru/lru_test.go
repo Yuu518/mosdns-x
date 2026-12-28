@@ -23,6 +23,45 @@ import (
 	"testing"
 )
 
+func TestCleanBatch(t *testing.T) {
+	q := NewLRU[int, int](8, nil)
+	for i := range 8 {
+		q.Add(i, i)
+	}
+	var cursor CleanCursor[int, int]
+	removeEven := func(k, v int) bool { return k%2 == 0 }
+	for i := range 4 {
+		n, more := q.CleanBatch(&cursor, 2, removeEven)
+		if n != 1 || more != (i < 3) {
+			t.Fatalf("batch %d: removed %d, more %v", i, n, more)
+		}
+	}
+	for _, want := range []int{1, 3, 5, 7} {
+		if k, _, ok := q.PopOldest(); !ok || k != want {
+			t.Fatalf("eviction order changed: got %d, want %d", k, want)
+		}
+	}
+}
+
+func TestCleanBatchReplacedCursor(t *testing.T) {
+	q := NewLRU[int, int](2, nil)
+	q.Add(1, 1)
+	q.Add(2, 2)
+	var cursor CleanCursor[int, int]
+	remove := func(int, int) bool { return true }
+	if n, more := q.CleanBatch(&cursor, 1, remove); n != 1 || !more {
+		t.Fatal("expected a second batch")
+	}
+	q.Del(2)
+	q.Add(2, 3)
+	if n, more := q.CleanBatch(&cursor, 1, remove); n != 0 || more {
+		t.Fatal("resumed from a detached entry")
+	}
+	if v, ok := q.Get(2); !ok || v != 3 {
+		t.Fatal("removed replacement")
+	}
+}
+
 func Test_lru(t *testing.T) {
 	var q *LRU[int, int]
 	reset := func(maxSize int) {

@@ -104,8 +104,29 @@ func (q *LRU[K, V]) PopOldest() (key K, v V, ok bool) {
 }
 
 func (q *LRU[K, V]) Clean(f func(key K, v V) (remove bool)) (removed int) {
-	e := q.l.Front()
-	for e != nil {
+	var cursor CleanCursor[K, V]
+	removed, _ = q.CleanBatch(&cursor, q.Len(), f)
+	return removed
+}
+
+type CleanCursor[K comparable, V any] struct {
+	next      *list.Elem[KV[K, V]]
+	remaining int
+}
+
+func (q *LRU[K, V]) CleanBatch(cursor *CleanCursor[K, V], limit int, f func(K, V) bool) (removed int, more bool) {
+	if limit <= 0 {
+		return 0, false
+	}
+	e := cursor.next
+	if e == nil {
+		e = q.l.Front()
+		cursor.remaining = q.Len()
+	} else if q.m[e.Value.key] != e {
+		cursor.next = nil
+		return 0, false
+	}
+	for e != nil && limit > 0 && cursor.remaining > 0 {
 		next := e.Next() // Delete e will clean its pointers. Save it first.
 		key, v := e.Value.key, e.Value.v
 		if remove := f(key, v); remove {
@@ -113,8 +134,14 @@ func (q *LRU[K, V]) Clean(f func(key K, v V) (remove bool)) (removed int) {
 			removed++
 		}
 		e = next
+		limit--
+		cursor.remaining--
 	}
-	return removed
+	if cursor.remaining <= 0 {
+		e = nil
+	}
+	cursor.next = e
+	return removed, e != nil
 }
 
 func (q *LRU[K, V]) Get(key K) (v V, ok bool) {

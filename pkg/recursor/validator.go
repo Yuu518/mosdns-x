@@ -86,6 +86,7 @@ func (r *Resolver) validateSet(ctx context.Context, st *reqState, s *rrset) (sec
 	if sec, ede := s.status(); sec != secUnchecked {
 		return sec, ede, nil
 	}
+	st.initShared()
 	sec, ede, err := r.checkSet(ctx, st, s)
 	if err != nil {
 		return 0, 0, err
@@ -192,6 +193,7 @@ func (r *Resolver) validateNeg(ctx context.Context, st *reqState, n *negative) (
 	if sec, ede := n.status(); sec != secUnchecked {
 		return sec, ede, nil
 	}
+	st.initShared()
 	sec, ede, err := r.checkNeg(ctx, st, n)
 	if err != nil {
 		return 0, 0, err
