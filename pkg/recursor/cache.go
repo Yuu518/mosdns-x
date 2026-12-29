@@ -1,6 +1,7 @@
 package recursor
 
 import (
+	"hash/maphash"
 	"net/netip"
 	"slices"
 	"sort"
@@ -159,6 +160,8 @@ type nsecZone struct {
 
 type cache struct {
 	now    func() time.Time
+	seed   maphash.Seed
+	writes [cacheShards]sync.Mutex
 	sets   *concurrent_lru.ShardedLRU[*rrset]
 	parent *concurrent_lru.ShardedLRU[*rrset]
 	negs   *concurrent_lru.ShardedLRU[*negative]
@@ -179,6 +182,7 @@ func newCache(size int, now func() time.Time) *cache {
 	}
 	return &cache{
 		now:    now,
+		seed:   maphash.MakeSeed(),
 		sets:   concurrent_lru.NewShardedLRU[*rrset](cacheShards, per, nil),
 		parent: concurrent_lru.NewShardedLRU[*rrset](cacheShards, negPer, nil),
 		negs:   concurrent_lru.NewShardedLRU[*negative](cacheShards, negPer, nil),
@@ -200,6 +204,7 @@ func (r *Resolver) startCacheCleanup() {
 				return
 			case <-t.C:
 				r.cache.cleanShard(i)
+				r.infra.cleanShard(i)
 			}
 		}
 	}()
@@ -224,6 +229,10 @@ func (c *cache) cleanShard(i int) {
 	}
 }
 
+func delEntry[V comparable](entries *concurrent_lru.ShardedLRU[V], key string, value V) {
+	entries.DelIf(key, func(current V) bool { return current == value })
+}
+
 func (c *cache) putParent(s *rrset) {
 	c.parent.Add(setKey(s.name, s.rtype), s)
 }
@@ -235,7 +244,7 @@ func (c *cache) getParent(name string, t uint16) *rrset {
 		return nil
 	}
 	if !c.now().Before(s.expire) {
-		c.parent.Del(k)
+		delEntry(c.parent, k, s)
 		return nil
 	}
 	return s
@@ -251,7 +260,7 @@ func (c *cache) getNegativeEntry(k string) *negative {
 		return nil
 	}
 	if !c.now().Before(n.expire) {
-		c.negs.Del(k)
+		delEntry(c.negs, k, n)
 		return nil
 	}
 	return n
@@ -389,7 +398,7 @@ func (c *cache) getSetByKey(k string, minTrust trustLevel) *rrset {
 		return nil
 	}
 	if !c.now().Before(s.expire) {
-		c.sets.Del(k)
+		delEntry(c.sets, k, s)
 		return nil
 	}
 	if s.trust < minTrust {
@@ -398,12 +407,58 @@ func (c *cache) getSetByKey(k string, minTrust trustLevel) *rrset {
 	return s
 }
 
-func (c *cache) putSet(s *rrset) {
-	k := setKey(s.name, s.rtype)
-	if old, ok := c.sets.Get(k); ok && c.now().Before(old.expire) && old.trust > s.trust {
+func (c *cache) storeResult(name string, qtype uint16, res, previous *lookupResult) {
+	mu := &c.writes[maphash.String(c.seed, name)%cacheShards]
+	mu.Lock()
+	defer mu.Unlock()
+	if previous != nil {
+		if n := previous.neg; n != nil {
+			if old, _ := c.negs.Get(n.cacheKey()); old != n {
+				return
+			}
+		} else {
+			s := previous.sets[0]
+			if old, _ := c.sets.Get(setKey(s.name, s.rtype)); old != s {
+				return
+			}
+		}
+	}
+	now := c.now()
+	k := setKey(name, qtype)
+	if n := res.neg; n != nil {
+		if n.scope != 0 || n.soa == nil || !now.Before(n.expire) {
+			return
+		}
+		c.putNeg(n)
+		c.sets.DelIf(k, func(s *rrset) bool { return s.trust == trustAnswer && (n.ecsOK || !s.ecsOK) })
+		if n.rcode == dns.RcodeNameError {
+			c.negs.DelIf(k, func(old *negative) bool { return n.ecsOK || !old.ecsOK })
+		} else {
+			c.negs.DelIf(nxKey(name), func(old *negative) bool { return n.ecsOK || !old.ecsOK })
+		}
 		return
 	}
-	c.sets.Add(k, s)
+	for _, s := range res.sets {
+		if s.synth || s.scope != 0 || !now.Before(s.expire) {
+			continue
+		}
+		c.putSet(s)
+		if s.name != name {
+			continue
+		}
+		conflicts := func(n *negative) bool { return s.ecsOK || !n.ecsOK }
+		c.negs.DelIf(nxKey(name), conflicts)
+		c.negs.DelIf(k, conflicts)
+		if s.rtype != qtype {
+			c.negs.DelIf(setKey(name, s.rtype), conflicts)
+		}
+	}
+}
+
+func (c *cache) putSet(s *rrset) {
+	c.sets.AddIf(setKey(s.name, s.rtype), s, func(old *rrset) bool {
+		return old.trust <= s.trust || !c.now().Before(old.expire)
+	})
 }
 
 func (c *cache) delSet(name string, t uint16) {
@@ -421,17 +476,19 @@ func (c *cache) getNegByKey(name, k string) *negative {
 	return c.getNegativeEntry(k)
 }
 
-func (c *cache) putNeg(n *negative) {
-	k := setKey(n.name, n.qtype)
+func (n *negative) cacheKey() string {
 	if n.rcode == dns.RcodeNameError {
-		k = nxKey(n.name)
+		return nxKey(n.name)
 	}
-	c.negs.Add(k, n)
+	return setKey(n.name, n.qtype)
+}
+
+func (c *cache) putNeg(n *negative) {
+	c.negs.Add(n.cacheKey(), n)
 }
 
 func (c *cache) delNeg(n *negative) {
-	c.negs.Del(setKey(n.name, n.qtype))
-	c.negs.Del(nxKey(n.name))
+	delEntry(c.negs, n.cacheKey(), n)
 }
 
 func (c *cache) getBogus(name string, t uint16) *bogusEntry {
@@ -441,7 +498,7 @@ func (c *cache) getBogus(name string, t uint16) *bogusEntry {
 		return nil
 	}
 	if !c.now().Before(b.expire) {
-		c.bogus.Del(k)
+		delEntry(c.bogus, k, b)
 		return nil
 	}
 	return b
@@ -457,7 +514,7 @@ func (c *cache) getKeys(zone string) *zoneSec {
 		return nil
 	}
 	if !c.now().Before(z.expire) {
-		c.keys.Del(zone)
+		delEntry(c.keys, zone, z)
 		return nil
 	}
 	return z

@@ -59,6 +59,24 @@ func (c *ShardedLRU[V]) Del(key string) {
 	sl.Del(key)
 }
 
+func (c *ShardedLRU[V]) AddIf(key string, v V, replace func(V) bool) {
+	s := c.getShard(key)
+	s.Lock()
+	defer s.Unlock()
+	if old, ok := s.lru.Get(key); !ok || replace(old) {
+		s.lru.Add(key, v)
+	}
+}
+
+func (c *ShardedLRU[V]) DelIf(key string, match func(V) bool) {
+	s := c.getShard(key)
+	s.Lock()
+	defer s.Unlock()
+	if v, ok := s.lru.Get(key); ok && match(v) {
+		s.lru.Del(key)
+	}
+}
+
 func (c *ShardedLRU[V]) Clean(f func(key string, v V) (remove bool)) (removed int) {
 	for i := range c.l {
 		removed += c.l[i].Clean(f)

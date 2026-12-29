@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/miekg/dns"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/pmkol/mosdns-x/coremain"
 	"github.com/pmkol/mosdns-x/pkg/executable_seq"
@@ -79,5 +80,28 @@ func TestExec(t *testing.T) {
 	}
 	if qCtx.R() == nil || qCtx.R().Rcode != dns.RcodeNotImplemented || qCtx.R().Id != q.Id {
 		t.Fatalf("unexpected response %v", qCtx.R())
+	}
+}
+
+func TestRecursiveMetrics(t *testing.T) {
+	p, err := newRecursive(coremain.NewBP("test", PluginType, nil, nil), &Args{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(p.collectors()...)
+	metrics, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	have := make(map[string]bool)
+	for _, m := range metrics {
+		have[m.GetName()] = true
+	}
+	for _, name := range []string{"coalesced_query_total", "upstream_timeout_total", "upstream_retry_total", "hedged_query_total", "ipv4_fallback_total", "ipv6_fallback_total"} {
+		if !have[name] {
+			t.Errorf("missing metric %s", name)
+		}
 	}
 }

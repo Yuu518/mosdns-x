@@ -197,3 +197,48 @@ func TestNSECExpiryAndRefresh(t *testing.T) {
 		t.Fatal("refreshed NSEC proof unavailable")
 	}
 }
+
+func TestExpiredLookupPreservesRefresh(t *testing.T) {
+	now := time.Now()
+	entered := make(chan struct{})
+	resume := make(chan struct{})
+	c := newCache(1024, func() time.Time {
+		select {
+		case <-entered:
+		default:
+			close(entered)
+			<-resume
+		}
+		return now
+	})
+	const name = "www.example.net."
+	c.putSet(&rrset{name: name, rtype: dns.TypeA, expire: now, trust: trustAnswer})
+	done := make(chan struct{})
+	go func() { c.getSet(name, dns.TypeA, trustAnswer); close(done) }()
+	<-entered
+	fresh := &rrset{name: name, rtype: dns.TypeA, expire: now.Add(time.Hour), trust: trustAnswer}
+	c.putSet(fresh)
+	close(resume)
+	<-done
+	if c.getSet(name, dns.TypeA, trustAnswer) != fresh {
+		t.Fatal("expired lookup removed the replacement")
+	}
+}
+
+func TestAnswerPreservedOverGlue(t *testing.T) {
+	now := time.Now()
+	c := newCache(1024, func() time.Time { return now })
+	const name = "ns.example.org."
+	answer := &rrset{name: name, rtype: dns.TypeA, trust: trustAnswer, expire: now.Add(time.Minute)}
+	glue := &rrset{name: name, rtype: dns.TypeA, trust: trustGlue, expire: now.Add(time.Hour)}
+	c.putSet(answer)
+	c.putSet(glue)
+	if c.getSet(name, dns.TypeA, trustAnswer) != answer {
+		t.Fatal("glue replaced live answer")
+	}
+	now = now.Add(time.Minute)
+	c.putSet(glue)
+	if c.getSet(name, dns.TypeA, trustGlue) != glue {
+		t.Fatal("expired answer prevented glue refresh")
+	}
+}

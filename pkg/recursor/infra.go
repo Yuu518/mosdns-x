@@ -1,13 +1,15 @@
 package recursor
 
 import (
+	"cmp"
+	"hash/maphash"
 	"math/rand/v2"
 	"net/netip"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
-	"github.com/pmkol/mosdns-x/pkg/concurrent_lru"
+	"github.com/pmkol/mosdns-x/pkg/lru"
 )
 
 const (
@@ -19,6 +21,8 @@ const (
 	lameDuration      = 15 * time.Minute
 	ednsDuration      = 15 * time.Minute
 	maxEDNSZones      = 64
+	maxLameZones      = 64
+	maxRetryTypes     = 16
 	backoffAfterFails = 4
 	backoffDuration   = time.Minute
 	dotOKDuration     = 3 * 24 * time.Hour
@@ -39,74 +43,137 @@ type ednsState struct {
 	until time.Time
 }
 
+type retryState struct {
+	rto   time.Duration
+	fails int
+	until time.Time
+}
+
 type serverInfo struct {
-	mu           sync.Mutex
-	samples      int
-	srtt         time.Duration
-	rttvar       time.Duration
-	rto          time.Duration
-	fails        int
-	backoffUntil time.Time
-	edns         map[string]ednsState
-	noECS        bool
-	lame         map[string]time.Time
-	dot          dotState
-	dotUntil     time.Time
-	dotProbing   bool
+	mu         sync.Mutex
+	samples    int
+	srtt       time.Duration
+	rttvar     time.Duration
+	retries    map[uint16]retryState
+	edns       map[string]ednsState
+	noECSUntil time.Time
+	lame       map[string]time.Time
+	dot        dotState
+	dotUntil   time.Time
+	dotProbing bool
 }
 
 func (s *serverInfo) calcRTO() time.Duration {
+	if s.samples == 0 {
+		return unknownTimeout
+	}
 	return clampDuration(s.srtt+4*s.rttvar, minTimeout, maxTimeout)
 }
 
-func (s *serverInfo) selectionRTT() time.Duration {
-	if s.samples == 0 {
-		if s.rto > unknownTimeout {
-			return s.rto
-		}
-		return unknownRTT
+func (s *serverInfo) retry(qtype uint16, now time.Time) retryState {
+	r, ok := s.retries[qtype]
+	if ok && !now.Before(r.until) {
+		delete(s.retries, qtype)
+		return retryState{}
 	}
-	if s.rto > s.calcRTO() {
-		return s.rto
+	return r
+}
+
+func (s *serverInfo) selectionRTT(retry retryState) time.Duration {
+	if retry.rto > s.calcRTO() {
+		return retry.rto
+	}
+	if s.samples == 0 {
+		return unknownRTT
 	}
 	return s.srtt + 4*s.rttvar
 }
 
-type infra struct {
-	now     func() time.Time
-	servers *concurrent_lru.ConcurrentLRU[netip.Addr, *serverInfo]
+type infraShard struct {
 	mu      sync.Mutex
+	servers *lru.LRU[netip.Addr, *serverInfo]
+}
+
+type infra struct {
+	now    func() time.Time
+	seed   maphash.Seed
+	shards [cacheShards]infraShard
 }
 
 func newInfra(now func() time.Time) *infra {
-	return &infra{
-		now:     now,
-		servers: concurrent_lru.NewConecurrentLRU[netip.Addr, *serverInfo](infraSize, nil),
+	in := &infra{now: now, seed: maphash.MakeSeed()}
+	for i := range in.shards {
+		in.shards[i].servers = lru.NewLRU[netip.Addr, *serverInfo](infraSize/cacheShards, nil)
 	}
+	return in
 }
 
 func (in *infra) get(addr netip.Addr) *serverInfo {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	s, ok := in.servers.Get(addr)
+	sh := &in.shards[maphash.Comparable(in.seed, addr)%cacheShards]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	s, ok := sh.servers.Get(addr)
 	if !ok {
 		s = &serverInfo{}
-		in.servers.Add(addr, s)
+		sh.servers.Add(addr, s)
 	}
 	return s
 }
 
-func (in *infra) timeout(addr netip.Addr) time.Duration {
+func (s *serverInfo) cleanExpired(now time.Time) {
+	for qt, r := range s.retries {
+		if !now.Before(r.until) {
+			delete(s.retries, qt)
+		}
+	}
+	for zone, until := range s.lame {
+		if !now.Before(until) {
+			delete(s.lame, zone)
+		}
+	}
+	for zone, e := range s.edns {
+		if !now.Before(e.until) {
+			delete(s.edns, zone)
+		}
+	}
+}
+
+func (in *infra) cleanShard(i int) {
+	sh := &in.shards[i]
+	if !sh.mu.TryLock() {
+		return
+	}
+	defer sh.mu.Unlock()
+	now := in.now()
+	sh.servers.Clean(func(_ netip.Addr, s *serverInfo) bool {
+		if s.mu.TryLock() {
+			s.cleanExpired(now)
+			if len(s.retries) == 0 {
+				s.retries = nil
+			}
+			if len(s.lame) == 0 {
+				s.lame = nil
+			}
+			if len(s.edns) == 0 {
+				s.edns = nil
+			}
+			s.mu.Unlock()
+		}
+		return false
+	})
+}
+
+func (in *infra) timeout(addr netip.Addr, qtype uint16) time.Duration {
 	s := in.get(addr)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.rto > 0 {
-		return s.rto
+	if len(s.retries) > 0 {
+		return max(s.calcRTO(), s.retry(qtype, in.now()).rto)
 	}
-	return unknownTimeout
+	return s.calcRTO()
 }
 
-func (in *infra) success(addr netip.Addr, rtt time.Duration) {
+func (in *infra) success(addr netip.Addr, qtype uint16, rtt time.Duration) {
 	s := in.get(addr)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -122,22 +189,33 @@ func (in *infra) success(addr netip.Addr, rtt time.Duration) {
 		s.rttvar += (delta - s.rttvar) / 4
 	}
 	s.samples++
-	s.rto = s.calcRTO()
-	s.fails = 0
-	s.backoffUntil = time.Time{}
+	delete(s.retries, qtype)
 }
 
-func (in *infra) failure(addr netip.Addr, timeout time.Duration) {
+func (in *infra) failure(addr netip.Addr, qtype uint16, timeout time.Duration, timedOut bool) {
 	s := in.get(addr)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.rto == 0 || s.rto >= timeout {
-		s.rto = min(2*timeout, maxTimeout)
+	now := in.now()
+	state := s.retry(qtype, now)
+	if state.fails >= backoffAfterFails || timeout < state.rto {
+		return
 	}
-	s.fails++
-	if s.fails >= backoffAfterFails {
-		s.backoffUntil = in.now().Add(backoffDuration)
+	if s.retries == nil {
+		s.retries = make(map[uint16]retryState)
 	}
+	if state.fails == 0 && len(s.retries) >= maxRetryTypes {
+		s.cleanExpired(now)
+		if len(s.retries) >= maxRetryTypes {
+			return
+		}
+	}
+	if timedOut {
+		state.rto = min(2*timeout, maxTimeout)
+	}
+	state.fails++
+	state.until = now.Add(backoffDuration)
+	s.retries[qtype] = state
 }
 
 func (in *infra) markLame(addr netip.Addr, zone string) {
@@ -147,7 +225,14 @@ func (in *infra) markLame(addr netip.Addr, zone string) {
 	if s.lame == nil {
 		s.lame = make(map[string]time.Time)
 	}
-	s.lame[zone] = in.now().Add(lameDuration)
+	now := in.now()
+	if len(s.lame) >= maxLameZones {
+		s.cleanExpired(now)
+		if _, ok := s.lame[zone]; !ok && len(s.lame) >= maxLameZones {
+			return
+		}
+	}
+	s.lame[zone] = now.Add(lameDuration)
 }
 
 func (in *infra) noEDNS(addr netip.Addr, zone string) bool {
@@ -170,12 +255,8 @@ func (in *infra) setEDNS(addr netip.Addr, zone string, works bool) {
 		s.edns = make(map[string]ednsState)
 	}
 	if len(s.edns) >= maxEDNSZones {
-		for z, e := range s.edns {
-			if !now.Before(e.until) {
-				delete(s.edns, z)
-			}
-		}
-		if len(s.edns) >= maxEDNSZones {
+		s.cleanExpired(now)
+		if _, ok := s.edns[zone]; !ok && len(s.edns) >= maxEDNSZones {
 			return
 		}
 	}
@@ -185,7 +266,7 @@ func (in *infra) setEDNS(addr netip.Addr, zone string, works bool) {
 func (in *infra) setNoECS(addr netip.Addr) {
 	s := in.get(addr)
 	s.mu.Lock()
-	s.noECS = true
+	s.noECSUntil = in.now().Add(ednsDuration)
 	s.mu.Unlock()
 }
 
@@ -193,7 +274,7 @@ func (in *infra) noECS(addr netip.Addr) bool {
 	s := in.get(addr)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.noECS
+	return !s.noECSUntil.IsZero() && in.now().Before(s.noECSUntil)
 }
 
 func (in *infra) dotStatus(addr netip.Addr) dotState {
@@ -247,16 +328,18 @@ type candidate struct {
 	penalized bool
 }
 
-func (in *infra) pick(addrs []netip.Addr, zone string, avoid map[netip.Addr]bool, n int) []netip.Addr {
+func (in *infra) pick(addrs []netip.Addr, zone string, qtype uint16, avoid map[netip.Addr]bool, n int) ([]netip.Addr, bool) {
 	now := in.now()
 	cands := make([]candidate, 0, len(addrs))
 	for _, a := range addrs {
 		s := in.get(a)
 		s.mu.Lock()
-		c := candidate{addr: a, rtt: s.selectionRTT()}
-		if now.Before(s.backoffUntil) {
-			c.penalized = true
+		retry := s.retry(qtype, now)
+		if retry.fails >= backoffAfterFails {
+			s.mu.Unlock()
+			continue
 		}
+		c := candidate{addr: a, rtt: s.selectionRTT(retry)}
 		if t, ok := s.lame[zone]; ok && now.Before(t) {
 			c.penalized = true
 		}
@@ -267,13 +350,17 @@ func (in *infra) pick(addrs []netip.Addr, zone string, avoid map[netip.Addr]bool
 		cands = append(cands, c)
 	}
 	rand.Shuffle(len(cands), func(i, j int) { cands[i], cands[j] = cands[j], cands[i] })
-	sort.SliceStable(cands, func(i, j int) bool {
-		if cands[i].penalized != cands[j].penalized {
-			return !cands[i].penalized
+	slices.SortStableFunc(cands, func(a, b candidate) int {
+		if a.penalized != b.penalized {
+			if a.penalized {
+				return 1
+			}
+			return -1
 		}
-		return cands[i].rtt < cands[j].rtt
+		return cmp.Compare(a.rtt, b.rtt)
 	})
-	out := make([]netip.Addr, 0, n)
+	canRace := n >= 2 && len(cands) >= 2 && !cands[1].penalized
+	out := addrs[:0]
 	for len(cands) > 0 && len(out) < n {
 		best := cands[0]
 		band := 1
@@ -284,5 +371,5 @@ func (in *infra) pick(addrs []netip.Addr, zone string, avoid map[netip.Addr]bool
 		out = append(out, cands[i].addr)
 		cands = append(cands[:i], cands[i+1:]...)
 	}
-	return out
+	return out, canRace
 }

@@ -371,6 +371,7 @@ func TestNSAddressExpiredWhileOtherTypeNegative(t *testing.T) {
 	e.zones["noglue.com."].AddText("mail.noglue.com. 300 A 192.0.2.41\n")
 	r := e.resolver(func(o *Opts) { o.NoIPv6 = false })
 	resolve(t, r, query("www.noglue.com.", dns.TypeA, false))
+	resolve(t, r, query("ns.example.org.", dns.TypeAAAA, false))
 	if r.cache.getNeg("ns.example.org.", dns.TypeAAAA) == nil {
 		t.Fatal("aaaa of the name server host was not negatively cached")
 	}
@@ -608,28 +609,28 @@ func TestInfraRTO(t *testing.T) {
 	clock := &fakeClock{now: time.Now()}
 	in := newInfra(clock.Now)
 	a := netip.MustParseAddr("192.0.2.1")
-	if in.timeout(a) != unknownTimeout {
+	if in.timeout(a, dns.TypeA) != unknownTimeout {
 		t.Fatal("unexpected timeout for an unknown server")
 	}
 	for i := 0; i < 20; i++ {
-		in.success(a, 50*time.Millisecond)
+		in.success(a, dns.TypeA, 50*time.Millisecond)
 	}
-	if got := in.timeout(a); got != minTimeout {
+	if got := in.timeout(a, dns.TypeA); got != minTimeout {
 		t.Fatalf("stable fast server timeout %v", got)
 	}
-	in.failure(a, minTimeout)
-	if got := in.timeout(a); got != 2*minTimeout {
+	in.failure(a, dns.TypeA, minTimeout, true)
+	if got := in.timeout(a, dns.TypeA); got != 2*minTimeout {
 		t.Fatalf("timeout not doubled after a loss: %v", got)
 	}
-	in.success(a, 50*time.Millisecond)
-	if got := in.timeout(a); got != minTimeout {
+	in.success(a, dns.TypeA, 50*time.Millisecond)
+	if got := in.timeout(a, dns.TypeA); got != minTimeout {
 		t.Fatalf("timeout not restored after success: %v", got)
 	}
 	b := netip.MustParseAddr("192.0.2.2")
 	for i := 0; i < 20; i++ {
-		in.success(b, time.Duration(100+400*(i%2))*time.Millisecond)
+		in.success(b, dns.TypeA, time.Duration(100+400*(i%2))*time.Millisecond)
 	}
-	if got := in.timeout(b); got <= 4*300*time.Millisecond/2 {
+	if got := in.timeout(b, dns.TypeA); got <= 4*300*time.Millisecond/2 {
 		t.Fatalf("jittery server timeout %v does not reflect variance", got)
 	}
 }

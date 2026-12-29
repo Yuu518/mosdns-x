@@ -33,6 +33,7 @@ const (
 	validationBudget  = 16
 	ednsSize          = 1232
 	maxDoTProbes      = 16
+	maxHedges         = 32
 	maxTargets        = 64
 	maxDPTargets      = 16
 	maxTargetNX       = 5
@@ -101,18 +102,24 @@ type Opts struct {
 }
 
 type Stats struct {
-	Queries         uint64
-	Errors          uint64
-	UpstreamQueries uint64
-	DoTQueries      uint64
-	CacheHits       uint64
-	Secure          uint64
-	Insecure        uint64
-	Bogus           uint64
-	Synthesized     uint64
-	Prefetches      uint64
-	CacheSize       int
-	LocalRootSerial uint32
+	Queries          uint64
+	Errors           uint64
+	UpstreamQueries  uint64
+	CoalescedQueries uint64
+	UpstreamTimeouts uint64
+	UpstreamRetries  uint64
+	HedgedQueries    uint64
+	IPv4Fallbacks    uint64
+	IPv6Fallbacks    uint64
+	DoTQueries       uint64
+	CacheHits        uint64
+	Secure           uint64
+	Insecure         uint64
+	Bogus            uint64
+	Synthesized      uint64
+	Prefetches       uint64
+	CacheSize        int
+	LocalRootSerial  uint32
 }
 
 type Resolver struct {
@@ -133,12 +140,19 @@ type Resolver struct {
 	cancel      context.CancelFunc
 	wg          sync.WaitGroup
 	probeSem    chan struct{}
+	hedgeSem    chan struct{}
 	prefetchSem chan struct{}
 	prefetching sync.Map
 
 	queries   atomic.Uint64
 	errs      atomic.Uint64
 	upstream  atomic.Uint64
+	coalesced atomic.Uint64
+	timeouts  atomic.Uint64
+	retries   atomic.Uint64
+	hedges    atomic.Uint64
+	fallback4 atomic.Uint64
+	fallback6 atomic.Uint64
 	dotQs     atomic.Uint64
 	cacheHits atomic.Uint64
 	secure    atomic.Uint64
@@ -204,6 +218,7 @@ func New(opts Opts) (*Resolver, error) {
 		ctx:         ctx,
 		cancel:      cancel,
 		probeSem:    make(chan struct{}, maxDoTProbes),
+		hedgeSem:    make(chan struct{}, maxHedges),
 		prefetchSem: make(chan struct{}, maxPrefetches),
 	}
 	if opts.AutoTrustFile != "" && !opts.DisableDNSSEC {
@@ -233,17 +248,23 @@ func (r *Resolver) Close() error {
 
 func (r *Resolver) Stats() Stats {
 	s := Stats{
-		Queries:         r.queries.Load(),
-		Errors:          r.errs.Load(),
-		UpstreamQueries: r.upstream.Load(),
-		DoTQueries:      r.dotQs.Load(),
-		CacheHits:       r.cacheHits.Load(),
-		Secure:          r.secure.Load(),
-		Insecure:        r.insecure.Load(),
-		Bogus:           r.bogus.Load(),
-		Synthesized:     r.synth.Load(),
-		Prefetches:      r.prefetchs.Load(),
-		CacheSize:       r.cache.len(),
+		Queries:          r.queries.Load(),
+		Errors:           r.errs.Load(),
+		UpstreamQueries:  r.upstream.Load(),
+		CoalescedQueries: r.coalesced.Load(),
+		UpstreamTimeouts: r.timeouts.Load(),
+		UpstreamRetries:  r.retries.Load(),
+		HedgedQueries:    r.hedges.Load(),
+		IPv4Fallbacks:    r.fallback4.Load(),
+		IPv6Fallbacks:    r.fallback6.Load(),
+		DoTQueries:       r.dotQs.Load(),
+		CacheHits:        r.cacheHits.Load(),
+		Secure:           r.secure.Load(),
+		Insecure:         r.insecure.Load(),
+		Bogus:            r.bogus.Load(),
+		Synthesized:      r.synth.Load(),
+		Prefetches:       r.prefetchs.Load(),
+		CacheSize:        r.cache.len(),
 	}
 	if r.local != nil {
 		s.LocalRootSerial = r.local.serial()
@@ -457,6 +478,8 @@ func (r *Resolver) resolveShared(ctx context.Context, key string, resolve func(c
 		r.pending[key] = call
 		r.wg.Add(1)
 		go r.runQuery(shared, key, call, resolve)
+	} else if key != "prime" {
+		r.coalesced.Add(1)
 	}
 	call.waiters++
 	r.pendingMu.Unlock()
@@ -614,7 +637,7 @@ func (r *Resolver) purge(ch *chainResult, st *reqState, avoid map[netip.Addr]boo
 	maps.Copy(next, avoid)
 	for _, s := range ch.sets {
 		if sec, _ := s.status(); sec == secBogus {
-			r.cache.delSet(s.name, s.rtype)
+			delEntry(r.cache.sets, setKey(s.name, s.rtype), s)
 			if s.server.IsValid() {
 				next[s.server] = true
 			}
@@ -638,7 +661,7 @@ func (r *Resolver) purge(ch *chainResult, st *reqState, avoid map[netip.Addr]boo
 	return next
 }
 
-func (r *Resolver) startPrefetch(name string, qtype uint16, ecs *dns.EDNS0_SUBNET) {
+func (r *Resolver) startPrefetch(name string, qtype uint16, ecs *dns.EDNS0_SUBNET, previous lookupResult) {
 	if r.ctx.Err() != nil {
 		return
 	}
@@ -664,10 +687,22 @@ func (r *Resolver) startPrefetch(name string, qtype uint16, ecs *dns.EDNS0_SUBNE
 		defer r.recoverPanic(nil)
 		ctx, cancel := context.WithTimeout(r.ctx, sharedTimeout)
 		defer cancel()
-		st := newReqState(false, ecs, nil)
+		st := newReqState(r.dnssecEnabled(), ecs, nil)
 		st.stack = map[string]bool{setKey(name, qtype): true}
-		if _, err := r.iterate(ctx, st, name, qtype, ecs != nil); err != nil {
+		res, err := r.iterate(ctx, st, name, qtype, ecs != nil)
+		if err != nil {
 			r.logger.Debug("prefetch failed", zap.String("name", name), zap.Uint16("qtype", qtype), zap.Error(err))
+			return
+		}
+		if st.validate {
+			st.stack = nil
+			sec, _, err := r.validateChain(ctx, st, res)
+			if err != nil || sec == secBogus {
+				return
+			}
+		}
+		if ctx.Err() == nil {
+			r.cache.storeResult(name, qtype, res, &previous)
 		}
 	}()
 }
@@ -681,7 +716,7 @@ func (r *Resolver) maybePrefetch(res *lookupResult, name string, qtype uint16, e
 		due = !now.Before(res.sets[0].prefetch)
 	}
 	if due {
-		r.startPrefetch(name, qtype, ecs)
+		r.startPrefetch(name, qtype, ecs, *res)
 	}
 }
 

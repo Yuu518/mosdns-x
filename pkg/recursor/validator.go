@@ -396,7 +396,7 @@ func (r *Resolver) fetchKeys(ctx context.Context, st *reqState, zone string, ds 
 	}
 	if err != nil {
 		ks.setStatus(secBogus, edeFor(err))
-		r.cache.delSet(zone, dns.TypeDNSKEY)
+		delEntry(r.cache.sets, setKey(zone, dns.TypeDNSKEY), ks)
 		st.addBogusServer(ks.server)
 		return bogusZone(zone, edeFor(err)), nil
 	}
@@ -513,7 +513,7 @@ func (r *Resolver) childSec(ctx context.Context, st *reqState, zone string) (*zo
 	} else if sec != secSecure {
 		if _, err := dnssec.VerifyRRset(ds.rrs, ds.sigs, ps.keys, r.now(), st.vbudget); err != nil {
 			ds.setStatus(secBogus, edeFor(err))
-			r.cache.delSet(zone, dns.TypeDS)
+			delEntry(r.cache.sets, setKey(zone, dns.TypeDS), ds)
 			st.addBogusServer(ds.server)
 			return bogusZone(zone, edeFor(err)), nil
 		}

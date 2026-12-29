@@ -213,3 +213,26 @@ func TestCanceledBeforeResolve(t *testing.T) {
 		}
 	})
 }
+
+func TestSharedTimeoutStats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		r := e.resolver()
+		resolve(t, r, query("www.insecure.com.", dns.TypeA, false))
+		e.net.server(addrInsecure).timeout = true
+		before := r.Stats()
+		done := make(chan error, 6)
+		for range cap(done) {
+			go func() { _, err := r.Resolve(t.Context(), query("www.insecure.com.", dns.TypeAAAA, false)); done <- err }()
+		}
+		for range cap(done) {
+			if <-done == nil {
+				t.Fatal("expected timeout")
+			}
+		}
+		after := r.Stats()
+		if after.Errors-before.Errors != 6 || after.CoalescedQueries-before.CoalescedQueries != 5 || after.UpstreamTimeouts-before.UpstreamTimeouts != 1 || after.UpstreamQueries-before.UpstreamQueries != 1 {
+			t.Fatalf("unexpected counters: before=%+v after=%+v", before, after)
+		}
+	})
+}

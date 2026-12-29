@@ -125,7 +125,11 @@ func (r *Resolver) lookup(ctx context.Context, st *reqState, name string, qtype 
 	st.stack[key] = true
 	defer delete(st.stack, key)
 	st.initShared()
-	return r.iterate(ctx, st, name, qtype, useECS)
+	res, err := r.iterate(ctx, st, name, qtype, useECS)
+	if err == nil {
+		r.cache.storeResult(name, qtype, res, nil)
+	}
+	return res, err
 }
 
 func deriveNX(n *negative, name string, qtype uint16) *negative {
@@ -291,7 +295,7 @@ func (r *Resolver) iterate(ctx context.Context, st *reqState, name string, qtype
 		if err != nil {
 			if errors.Is(err, errNoAddrs) && zone != "." && !refetched[zone] {
 				refetched[zone] = true
-				r.cache.delSet(zone, dns.TypeNS)
+				delEntry(r.cache.sets, setKey(zone, dns.TypeNS), ns)
 				zone, ns = r.findCut(ctx, zone, dns.TypeDS)
 				known = zone
 				continue
@@ -324,16 +328,17 @@ func (r *Resolver) iterate(ctx context.Context, st *reqState, name string, qtype
 				continue
 			}
 			if sr.kind == kindAnswer {
-				sets := r.storeAnswer(sr, zone, qn, qt)
+				sets := r.answerSets(sr, zone, qn, qt)
 				if len(sets) == 0 {
 					return nil, fmt.Errorf("%w: answer for %s from %s", errMalformed, qn, sr.from)
 				}
 				return &lookupResult{sets: sets}, nil
 			}
-			return &lookupResult{neg: r.storeNegative(sr, zone, qn, qt)}, nil
+			return &lookupResult{neg: r.negativeAnswer(sr, zone, qn, qt)}, nil
 		case kindNXDomain:
 			if !full {
-				n := r.storeNegative(sr, zone, qn, qt)
+				n := r.negativeAnswer(sr, zone, qn, qt)
+				r.cache.storeResult(qn, qt, &lookupResult{neg: n}, nil)
 				if st.validate {
 					if sec, _, err := r.validateNeg(ctx, st, n); err == nil && sec == secSecure {
 						return &lookupResult{neg: deriveNX(n, name, qtype)}, nil
@@ -342,7 +347,7 @@ func (r *Resolver) iterate(ctx context.Context, st *reqState, name string, qtype
 				minimize = false
 				continue
 			}
-			return &lookupResult{neg: r.storeNegative(sr, zone, qn, qt)}, nil
+			return &lookupResult{neg: r.negativeAnswer(sr, zone, qn, qt)}, nil
 		}
 	}
 }
@@ -401,33 +406,36 @@ func (r *Resolver) queryable(a netip.Addr) bool {
 	return r.hints.has(a)
 }
 
-func (r *Resolver) cachedAddrs(zone string, ns *rrset, parent bool) ([]netip.Addr, []string) {
+type nsTarget struct {
+	host  string
+	types [2]uint16
+}
+
+func (r *Resolver) cachedAddrs(zone string, ns *rrset, parent bool) ([]netip.Addr, []nsTarget) {
 	var addrs []netip.Addr
-	var missing []string
+	var missing []nsTarget
 	for _, host := range nsHosts(ns) {
-		var got []netip.Addr
-		unknown := false
-		for _, t := range r.addrTypes() {
+		target := nsTarget{host: host}
+		for i, t := range r.addrTypes() {
 			known := false
 			if parent {
 				if s := r.cache.getParent(host, t); s != nil {
 					known = true
-					got = append(got, addrsOf(s)...)
+					addrs = append(addrs, addrsOf(s)...)
 				}
 			}
 			if s := r.cache.getSet(host, t, trustGlue); s != nil {
 				known = true
-				got = append(got, addrsOf(s)...)
+				addrs = append(addrs, addrsOf(s)...)
 			} else if n := r.cache.getNeg(host, t); n != nil {
 				known = true
 			}
 			if !known {
-				unknown = true
+				target.types[i] = t
 			}
 		}
-		addrs = append(addrs, got...)
-		if len(got) == 0 && unknown {
-			missing = append(missing, host)
+		if target.types != [2]uint16{} {
+			missing = append(missing, target)
 		}
 	}
 	if zone == "." && len(addrs) == 0 {
@@ -457,42 +465,74 @@ type targetResult struct {
 	host  string
 	addrs []netip.Addr
 	nx    bool
-	fatal bool
 }
 
-func (r *Resolver) resolveNSAddrs(ctx context.Context, st *reqState, zone string, missing []string, done map[string]bool) ([]netip.Addr, bool) {
-	var todo []string
+type targetBatch struct {
+	results chan targetResult
+	pending int
+	cancel  context.CancelFunc
+	nx      map[string]bool
+}
+
+func (b *targetBatch) next(st *reqState) []netip.Addr {
+	for b.pending > 0 {
+		res := <-b.results
+		b.pending--
+		if res.nx && !b.nx[res.host] {
+			if b.nx == nil {
+				b.nx = make(map[string]bool)
+			}
+			b.nx[res.host] = true
+			st.targetNX.Add(1)
+		}
+		if len(res.addrs) > 0 {
+			return res.addrs
+		}
+	}
+	return nil
+}
+
+func (b *targetBatch) close(st *reqState) {
+	b.cancel()
+	for b.pending > 0 {
+		b.next(st)
+	}
+}
+
+func (r *Resolver) resolveNSAddrs(ctx context.Context, st *reqState, zone string, missing []nsTarget, done map[string]bool) *targetBatch {
+	var todo []nsTarget
 	for _, h := range missing {
-		if !done[h] {
+		if !done[h.host] {
 			todo = append(todo, h)
 		}
 	}
 	if len(todo) == 0 || st.depth >= maxDepth || st.nxExceeded() {
-		return nil, false
+		return nil
 	}
 	rand.Shuffle(len(todo), func(i, j int) { todo[i], todo[j] = todo[j], todo[i] })
 	n := st.reserveTargets(zone, min(len(todo), targetFetch(st.depth)))
 	if n == 0 {
-		return nil, false
+		return nil
 	}
 	todo = todo[:n]
-	types := r.addrTypes()
-	results := make(chan targetResult, len(todo)*len(types))
-	var wg sync.WaitGroup
-	for _, host := range todo {
+	ctx, cancel := context.WithCancel(ctx)
+	b := &targetBatch{results: make(chan targetResult, len(todo)*2), cancel: cancel}
+	for _, target := range todo {
+		host := target.host
 		done[host] = true
-		for _, t := range types {
+		for _, t := range target.types {
+			if t == 0 {
+				continue
+			}
 			c := st.fork()
-			c.depth = st.depth + 1
-			wg.Add(1)
-			go func(host string, t uint16) {
-				defer wg.Done()
-				defer r.recoverPanic(nil)
+			c.depth++
+			b.pending++
+			go func() {
 				res := targetResult{host: host}
+				defer func() { b.results <- res }()
+				defer r.recoverPanic(nil)
 				ch, err := r.resolveChain(ctx, c, host, t, false)
 				if err != nil {
-					res.fatal = errors.Is(err, errBudget) || ctx.Err() != nil
-					results <- res
 					return
 				}
 				for _, s := range ch.sets {
@@ -501,39 +541,38 @@ func (r *Resolver) resolveNSAddrs(ctx context.Context, st *reqState, zone string
 					}
 				}
 				res.nx = ch.neg != nil && ch.neg.rcode == dns.RcodeNameError
-				results <- res
-			}(host, t)
+			}()
 		}
 	}
-	wg.Wait()
-	close(results)
-	var out []netip.Addr
-	nxHosts := make(map[string]bool)
-	for res := range results {
-		out = append(out, res.addrs...)
-		if res.nx {
-			nxHosts[res.host] = true
-		}
-	}
-	st.targetNX.Add(int32(len(nxHosts)))
-	return out, true
+	return b
 }
 
 type step struct {
 	zone        string
 	qn          string
 	qt          uint16
-	sendECS     bool
+	ecs         *dns.EDNS0_SUBNET
 	maxTimeouts int
 	expectSig   bool
 	tried       map[netip.Addr]bool
 	done        map[string]bool
 	extra       []netip.Addr
 	attempts    int
+	firstIPv4   bool
 	timeouts    int
 	empties     int
 	lastErr     error
 	fallback    *serverResponse
+}
+
+func (sp *step) start(r *Resolver, a netip.Addr) {
+	if sp.attempts == 0 {
+		sp.firstIPv4 = a.Is4()
+	} else {
+		r.retries.Add(1)
+	}
+	sp.attempts++
+	sp.tried[a] = true
 }
 
 func (r *Resolver) dnssecExpected(zone string) bool {
@@ -583,31 +622,39 @@ func (r *Resolver) query(ctx context.Context, st *reqState, zone string, ns *rrs
 		zone:        zone,
 		qn:          qn,
 		qt:          qt,
-		sendECS:     sendECS,
 		maxTimeouts: maxTimeouts,
 		expectSig:   st.validate && r.dnssecExpected(zone),
 		tried:       make(map[netip.Addr]bool),
-		done:        make(map[string]bool),
 		lastErr:     errNoServers,
 	}
-	sr, err := r.tryServers(ctx, st, sp, ns, false)
-	if sr != nil || err != nil {
-		return sr, err
+	if sendECS {
+		sp.ecs = st.ecs
 	}
-	if sp.fallback == nil {
+	sr, err := r.tryServers(ctx, st, sp, ns, false)
+	if err == nil && sr == nil && sp.fallback == nil {
 		if pns := r.parentNS(zone); pns != nil {
 			st.parentNS.Store(true)
 			sp.extra = nil
 			sr, err = r.tryServers(ctx, st, sp, pns, true)
-			if sr != nil || err != nil {
-				return sr, err
-			}
 		}
 	}
-	if sp.fallback != nil {
-		return sp.fallback, nil
+	if err != nil {
+		return nil, err
 	}
-	if sp.attempts == 0 {
+	if sr == nil {
+		sr = sp.fallback
+	}
+	if sr != nil {
+		if sr.from.Is4() != sp.firstIPv4 {
+			if sp.firstIPv4 {
+				r.fallback6.Add(1)
+			} else {
+				r.fallback4.Add(1)
+			}
+		}
+		return sr, nil
+	}
+	if sp.attempts == 0 && len(sp.tried) == 0 {
 		return nil, fmt.Errorf("%w for zone %s", errNoAddrs, zone)
 	}
 	return nil, sp.lastErr
@@ -637,23 +684,52 @@ func hasRRSIG(m *dns.Msg) bool {
 }
 
 func (r *Resolver) tryServers(ctx context.Context, st *reqState, sp *step, ns *rrset, parent bool) (*serverResponse, error) {
+	var batch *targetBatch
+	defer func() {
+		if batch != nil {
+			batch.close(st)
+		}
+	}()
 	limit := sp.attempts + maxServersPerStep
 	for sp.attempts < limit {
 		cached, missing := r.cachedAddrs(sp.zone, ns, parent)
-		var addrs []netip.Addr
+		all := append(cached, sp.extra...)
+		addrs := all[:0]
 		seen := make(map[netip.Addr]bool)
-		for _, a := range append(cached, sp.extra...) {
+		for _, a := range all {
 			if !sp.tried[a] && !seen[a] && r.familyAllowed(a) && r.queryable(a) {
 				seen[a] = true
 				addrs = append(addrs, a)
 			}
 		}
-		if len(addrs) == 0 {
-			more, ok := r.resolveNSAddrs(ctx, st, sp.zone, missing, sp.done)
-			if !ok {
-				return nil, nil
+		hedge := false
+		if len(addrs) > 0 {
+			picked, ok := r.infra.pick(addrs, sp.zone, sp.qt, st.avoid, limit-sp.attempts)
+			hedge = ok && sp.attempts == 0 && !parent && st.depth == 0 && !st.noWait && sp.maxTimeouts == 0 && st.budget.Load() > 1
+			if len(picked) == 0 {
+				for _, a := range addrs {
+					sp.tried[a] = true
+				}
 			}
-			sp.extra = append(sp.extra, more...)
+			addrs = picked
+		}
+		if len(addrs) == 0 {
+			if batch == nil || batch.pending == 0 {
+				if batch != nil {
+					batch.cancel()
+				}
+				if len(missing) == 0 {
+					return nil, nil
+				}
+				if sp.done == nil {
+					sp.done = make(map[string]bool)
+				}
+				batch = r.resolveNSAddrs(ctx, st, sp.zone, missing, sp.done)
+				if batch == nil {
+					return nil, nil
+				}
+			}
+			sp.extra = append(sp.extra, batch.next(st)...)
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -662,55 +738,121 @@ func (r *Resolver) tryServers(ctx context.Context, st *reqState, sp *step, ns *r
 			}
 			continue
 		}
-		for _, a := range r.infra.pick(addrs, sp.zone, st.avoid, limit-sp.attempts) {
-			sp.attempts++
-			sp.tried[a] = true
-			sr, err := r.send(ctx, st, a, sp.zone, sp.qn, sp.qt, sp.sendECS)
-			if err != nil {
-				sp.lastErr = err
-				if errors.Is(err, errBudget) || ctx.Err() != nil {
-					return nil, err
-				}
-				if errors.Is(err, errTimeout) {
-					sp.timeouts++
-					if sp.maxTimeouts > 0 && sp.timeouts >= sp.maxTimeouts {
-						return nil, err
-					}
-				}
+		if hedge {
+			sr, err := r.tryPair(ctx, st.reqShared, sp, addrs[0], addrs[1])
+			if sr != nil || err != nil {
+				return sr, err
+			}
+		}
+		for _, a := range addrs {
+			if sp.tried[a] {
 				continue
 			}
-			sr.kind, sr.child = classify(sr.msg, sp.zone, sp.qn, sp.qt)
-			sanitize(sr.msg, sp.zone)
-			switch sr.kind {
-			case kindLame:
-				r.infra.markLame(a, sp.zone)
-				sp.lastErr = fmt.Errorf("recursor: lame response from %s for %s %s in zone %s (%s)", a, sp.qn, dns.TypeToString[sp.qt], sp.zone, describeResponse(sr.msg))
-				continue
-			case kindFail:
-				sp.lastErr = fmt.Errorf("recursor: %s from %s", dns.RcodeToString[sr.msg.Rcode], a)
-				continue
+			sp.start(r, a)
+			sr, err := r.send(ctx, st.reqShared, sp, a)
+			if sr, err = r.acceptServer(ctx, sp, a, sr, err); sr != nil || err != nil {
+				return sr, err
 			}
-			if sr.kind == kindNoData && emptyMsg(sr.msg) {
-				sp.empties++
-				if sp.empties < emptyNoDataRetry {
-					if sp.fallback == nil {
-						sp.fallback = sr
-					}
-					sp.lastErr = fmt.Errorf("%w from %s", errEmptyNoData, a)
-					continue
-				}
-			}
-			if sp.expectSig && sp.attempts <= dnssecLameDetect && !hasRRSIG(sr.msg) {
-				if sp.fallback == nil {
-					sp.fallback = sr
-				}
-				sp.lastErr = fmt.Errorf("%w from %s", errDNSSECLame, a)
-				continue
-			}
-			return sr, nil
 		}
 	}
 	return nil, nil
+}
+
+func (r *Resolver) tryPair(ctx context.Context, st *reqShared, sp *step, first, second netip.Addr) (*serverResponse, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var pair struct {
+		mu     sync.Mutex
+		done   sync.WaitGroup
+		winner *serverResponse
+		fatal  error
+	}
+	finish := func(addr netip.Addr, sr *serverResponse, err error) {
+		pair.mu.Lock()
+		defer pair.mu.Unlock()
+		if pair.winner != nil || pair.fatal != nil {
+			return
+		}
+		pair.winner, pair.fatal = r.acceptServer(ctx, sp, addr, sr, err)
+		if pair.winner != nil || pair.fatal != nil {
+			cancel()
+		}
+	}
+	sp.start(r, first)
+	delay := min(r.infra.timeout(first, sp.qt)/2, 300*time.Millisecond)
+	pair.done.Add(1)
+	timer := time.AfterFunc(delay, func() {
+		defer pair.done.Done()
+		defer r.recoverPanic(nil)
+		select {
+		case r.hedgeSem <- struct{}{}:
+			defer func() { <-r.hedgeSem }()
+		default:
+			return
+		}
+		pair.mu.Lock()
+		if ctx.Err() != nil || st.exhausted() {
+			pair.mu.Unlock()
+			return
+		}
+		sp.start(r, second)
+		r.hedges.Add(1)
+		pair.mu.Unlock()
+		sr, err := r.send(ctx, st, sp, second)
+		finish(second, sr, err)
+	})
+	sr, err := r.send(ctx, st, sp, first)
+	if timer.Stop() {
+		return r.acceptServer(ctx, sp, first, sr, err)
+	}
+	finish(first, sr, err)
+	pair.done.Wait()
+	return pair.winner, pair.fatal
+}
+
+func (r *Resolver) acceptServer(ctx context.Context, sp *step, a netip.Addr, sr *serverResponse, err error) (*serverResponse, error) {
+	if err != nil {
+		sp.lastErr = err
+		if errors.Is(err, errBudget) || ctx.Err() != nil {
+			return nil, err
+		}
+		if errors.Is(err, errTimeout) {
+			sp.timeouts++
+			if sp.maxTimeouts > 0 && sp.timeouts >= sp.maxTimeouts {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+	sr.kind, sr.child = classify(sr.msg, sp.zone, sp.qn, sp.qt)
+	sanitize(sr.msg, sp.zone)
+	switch sr.kind {
+	case kindLame:
+		r.infra.markLame(a, sp.zone)
+		sp.lastErr = fmt.Errorf("recursor: lame response from %s for %s %s in zone %s (%s)", a, sp.qn, dns.TypeToString[sp.qt], sp.zone, describeResponse(sr.msg))
+		return nil, nil
+	case kindFail:
+		sp.lastErr = fmt.Errorf("recursor: %s from %s", dns.RcodeToString[sr.msg.Rcode], a)
+		return nil, nil
+	}
+	if sr.kind == kindNoData && emptyMsg(sr.msg) {
+		sp.empties++
+		if sp.empties < emptyNoDataRetry {
+			if sp.fallback == nil {
+				sp.fallback = sr
+			}
+			sp.lastErr = fmt.Errorf("%w from %s", errEmptyNoData, a)
+			return nil, nil
+		}
+	}
+	if sp.expectSig && sp.attempts <= dnssecLameDetect && !hasRRSIG(sr.msg) {
+		if sp.fallback == nil {
+			sp.fallback = sr
+		}
+		sp.lastErr = fmt.Errorf("%w from %s", errDNSSECLame, a)
+		return nil, nil
+	}
+	return sr, nil
 }
 
 func (r *Resolver) buildQuery(qn string, qt uint16, useEDNS, useECS bool, ecs *dns.EDNS0_SUBNET) *dns.Msg {
@@ -741,9 +883,10 @@ func ednsRejected(m *dns.Msg) bool {
 	return false
 }
 
-func (r *Resolver) send(ctx context.Context, st *reqState, addr netip.Addr, zone, qn string, qt uint16, sendECS bool) (*serverResponse, error) {
-	useEDNS := !r.infra.noEDNS(addr, zone)
-	useECS := sendECS && useEDNS && st.ecs != nil && !r.infra.noECS(addr)
+func (r *Resolver) send(ctx context.Context, st *reqShared, sp *step, addr netip.Addr) (response *serverResponse, err error) {
+	defer r.recoverPanic(&err)
+	useEDNS := !r.infra.noEDNS(addr, sp.zone)
+	useECS := useEDNS && sp.ecs != nil && !r.infra.noECS(addr)
 	fellBack := false
 	for retry := 0; ; retry++ {
 		if err := ctx.Err(); err != nil {
@@ -752,7 +895,7 @@ func (r *Resolver) send(ctx context.Context, st *reqState, addr netip.Addr, zone
 		if !st.spend() {
 			return nil, errBudget
 		}
-		q := r.buildQuery(qn, qt, useEDNS, useECS, st.ecs)
+		q := r.buildQuery(sp.qn, sp.qt, useEDNS, useECS, sp.ecs)
 		resp, err := r.exchangeOnce(ctx, addr, q)
 		if err != nil {
 			return nil, err
@@ -768,11 +911,11 @@ func (r *Resolver) send(ctx context.Context, st *reqState, addr netip.Addr, zone
 			continue
 		}
 		if useEDNS {
-			r.infra.setEDNS(addr, zone, true)
-		} else if fellBack && !r.dnssecExpected(zone) {
+			r.infra.setEDNS(addr, sp.zone, true)
+		} else if fellBack && !r.dnssecExpected(sp.zone) {
 			switch resp.Rcode {
 			case dns.RcodeSuccess, dns.RcodeNameError, dns.RcodeYXDomain:
-				r.infra.setEDNS(addr, zone, false)
+				r.infra.setEDNS(addr, sp.zone, false)
 			}
 		}
 		sr := &serverResponse{msg: resp, from: addr, sentECS: useECS}
@@ -804,20 +947,24 @@ func (r *Resolver) timedExchange(ctx context.Context, addr netip.Addr, q *dns.Ms
 		return nil, err
 	}
 	if err != nil {
-		r.infra.failure(addr, timeout)
 		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() || errors.Is(err, context.DeadlineExceeded) {
+		timedOut := errors.As(err, &ne) && ne.Timeout() || errors.Is(err, context.DeadlineExceeded)
+		if p == protoUDP {
+			r.infra.failure(addr, q.Question[0].Qtype, timeout, timedOut)
+		}
+		if timedOut {
+			r.timeouts.Add(1)
 			return nil, fmt.Errorf("%w: %s: %v", errTimeout, addr, err)
 		}
 		return nil, err
 	}
-	r.infra.success(addr, time.Since(start))
+	r.infra.success(addr, q.Question[0].Qtype, time.Since(start))
 	return resp, nil
 }
 
 func (r *Resolver) exchangeOnce(ctx context.Context, addr netip.Addr, q *dns.Msg) (*dns.Msg, error) {
 	r.upstream.Add(1)
-	timeout := r.infra.timeout(addr)
+	timeout := r.infra.timeout(addr, q.Question[0].Qtype)
 	if r.opts.OpportunisticDoT {
 		switch r.infra.dotStatus(addr) {
 		case dotOK:
@@ -1101,30 +1248,18 @@ func (r *Resolver) storeReferral(sr *serverResponse, zone string) *rrset {
 	return ns
 }
 
-func (r *Resolver) ecsFlags(sr *serverResponse) (cacheable, ecsOK bool) {
-	if sr.sentECS && sr.scope > 0 {
-		return false, false
-	}
-	if sr.sentECS {
-		return true, true
-	}
-	if sr.from.IsValid() {
-		return true, r.infra.noECS(sr.from)
-	}
-	return true, true
+func (r *Resolver) ecsOK(sr *serverResponse) bool {
+	return sr.sentECS || !sr.from.IsValid() || r.infra.noECS(sr.from)
 }
 
-func (r *Resolver) storeAnswer(sr *serverResponse, zone, qn string, qt uint16) []*rrset {
+func (r *Resolver) answerSets(sr *serverResponse, zone, qn string, qt uint16) []*rrset {
 	m := sr.msg
 	sets := group(m.Answer)
-	cacheable, ecsOK := r.ecsFlags(sr)
+	ecsOK := r.ecsOK(sr)
 	finish := func(s *rrset) {
 		r.finishSet(s, zone, sr.from, trustAnswer, maxCacheTTL)
 		s.ecsOK = ecsOK
 		s.scope = sr.scope
-		if cacheable {
-			r.cache.putSet(s)
-		}
 	}
 	if s := findSet(sets, qn, qt); s != nil {
 		for _, sig := range s.sigs {
@@ -1187,7 +1322,7 @@ func synthesizeDNAME(qn string, d *dns.DNAME) string {
 	return prefix + target
 }
 
-func (r *Resolver) storeNegative(sr *serverResponse, zone, qn string, qt uint16) *negative {
+func (r *Resolver) negativeAnswer(sr *serverResponse, zone, qn string, qt uint16) *negative {
 	m := sr.msg
 	sets := group(m.Ns)
 	n := &negative{
@@ -1198,10 +1333,8 @@ func (r *Resolver) storeNegative(sr *serverResponse, zone, qn string, qt uint16)
 		server: sr.from,
 		scope:  sr.scope,
 	}
-	cacheable, ecsOK := r.ecsFlags(sr)
-	n.ecsOK = ecsOK
+	n.ecsOK = r.ecsOK(sr)
 	var ttl uint32
-	haveTTL := false
 	for _, s := range sets {
 		if s.rtype == dns.TypeSOA && dns.IsSubDomain(s.name, qn) {
 			r.finishSet(s, zone, sr.from, trustAuthority, maxNegativeTTL)
@@ -1212,14 +1345,10 @@ func (r *Resolver) storeNegative(sr *serverResponse, zone, qn string, qt uint16)
 			if soa.Minttl < ttl {
 				ttl = soa.Minttl
 			}
-			haveTTL = true
 			break
 		}
 	}
 	n.proof = r.proofSets(sets, zone, sr.from)
-	if !haveTTL {
-		cacheable = false
-	}
 	now := r.now()
 	n.expire = now.Add(capTTL(ttl, maxNegativeTTL))
 	if n.soa != nil {
@@ -1236,12 +1365,6 @@ func (r *Resolver) storeNegative(sr *serverResponse, zone, qn string, qt uint16)
 	for _, p := range n.proof {
 		p.expire = n.expire
 		p.prefetch = n.prefetch
-	}
-	if !n.expire.After(now) {
-		cacheable = false
-	}
-	if cacheable && ttl > 0 {
-		r.cache.putNeg(n)
 	}
 	return n
 }
@@ -1273,9 +1396,11 @@ func (r *Resolver) prime(ctx context.Context, hints *rrset) {
 			}
 		}
 	}
-	st := newReqState(false, nil, nil)
-	for _, a := range r.infra.pick(addrs, ".", nil, 3) {
-		sr, err := r.send(ctx, st, a, ".", ".", dns.TypeNS, false)
+	st := newReqShared()
+	sp := &step{zone: ".", qn: ".", qt: dns.TypeNS}
+	picked, _ := r.infra.pick(addrs, ".", dns.TypeNS, nil, 3)
+	for _, a := range picked {
+		sr, err := r.send(ctx, st, sp, a)
 		if err != nil {
 			continue
 		}

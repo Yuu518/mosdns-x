@@ -2,7 +2,9 @@ package recursor
 
 import (
 	"net/netip"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/miekg/dns"
@@ -63,5 +65,95 @@ func TestPrefetchKey(t *testing.T) {
 	})
 	if n != 1 {
 		t.Fatalf("dnskey fetched %d times", n)
+	}
+}
+
+func TestPrefetchReplacesNegative(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		ecs    bool
+		nodata bool
+	}{
+		{"nx", false, false},
+		{"ecs", true, false},
+		{"nodata", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			const name = "mail.insecure.com."
+			z := e.zones["insecure.com."]
+			if tc.nodata {
+				z.AddText(name + " 300 AAAA 2001:db8::1\n")
+			}
+			r := e.resolver(func(o *Opts) { o.Prefetch = true })
+			q := query(name, dns.TypeA, false)
+			if tc.ecs {
+				q = ecsQuery(name, dns.TypeA)
+			}
+			resp := resolve(t, r, q)
+			want := dns.RcodeNameError
+			if tc.nodata {
+				want = dns.RcodeSuccess
+			}
+			if len(resp.Answer) != 0 || resp.Rcode != want {
+				t.Fatal(resp)
+			}
+			z.AddText(name + " 300 A 192.0.2.99\n")
+			e.clock.Advance(280 * time.Second)
+			resolve(t, r, q)
+			waitFor(t, "prefetch", func() bool { return r.Stats().Prefetches == 1 && prefetchIdle(r) })
+			e.net.reset()
+			resp = resolve(t, r, q)
+			if len(answerOf(resp, dns.TypeA)) != 1 || e.net.countTo(addrInsecure) != 0 || r.Stats().Prefetches != 1 {
+				t.Fatalf("refresh did not replace the negative answer: %v", resp)
+			}
+		})
+	}
+}
+
+func TestLatePrefetchPreservesRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		r := e.resolver(func(o *Opts) { o.Prefetch = true })
+		q := query("www.insecure.com.", dns.TypeA, false)
+		resolve(t, r, q)
+		release := make(chan struct{})
+		var calls atomic.Int32
+		e.net.server(addrInsecure).handler = func(q *dns.Msg) *dns.Msg {
+			m := e.zones["insecure.com."].Answer(q)
+			if calls.Add(1) == 1 {
+				<-release
+			} else {
+				m.Answer = mustParseRRs("www.insecure.com. 300 A 192.0.2.98\n")
+			}
+			return m
+		}
+		e.clock.Advance(280 * time.Second)
+		resolve(t, r, q)
+		synctest.Wait()
+		e.clock.Advance(21 * time.Second)
+		fresh := resolve(t, r, q)
+		close(release)
+		synctest.Wait()
+		after := resolve(t, r, q)
+		for _, resp := range []*dns.Msg{fresh, after} {
+			if len(resp.Answer) != 1 || resp.Answer[0].(*dns.A).A.String() != "192.0.2.98" {
+				t.Fatalf("lost fresh answer: %v", resp)
+			}
+		}
+	})
+}
+
+func TestBogusPrefetchKeepsSecureAnswer(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver(func(o *Opts) { o.Prefetch = true })
+	q := query("www.example.com.", dns.TypeA, true)
+	resolve(t, r, q)
+	e.net.server(addrExampleCom).tamper = true
+	e.clock.Advance(280 * time.Second)
+	resolve(t, r, q)
+	waitFor(t, "prefetch", func() bool { return r.Stats().Prefetches == 1 && prefetchIdle(r) })
+	if resp := resolve(t, r, q); !resp.AuthenticatedData || resp.Rcode != dns.RcodeSuccess {
+		t.Fatalf("lost validated data: %v", resp)
 	}
 }
