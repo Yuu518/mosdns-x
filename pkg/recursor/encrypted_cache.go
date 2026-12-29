@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	encryptedCacheFormat = "mosdns-x/encrypted-authorities/v1"
-	encryptedCacheLimit  = 4 << 20
+	encryptedCacheFormat   = "mosdns-x/encrypted-authorities/v1"
+	encryptedCacheLimit    = 4 << 20
+	legacyEncryptedFailTTL = 24 * time.Hour
 )
 
 type encryptedCache struct {
@@ -27,6 +28,7 @@ type encryptedServer struct {
 	Addr     netip.Addr `json:"addr"`
 	Protocol string     `json:"protocol"`
 	OK       bool       `json:"ok"`
+	Fails    int        `json:"fails,omitempty"`
 	Until    time.Time  `json:"until"`
 }
 
@@ -78,7 +80,7 @@ func (in *infra) loadEncryptedCache(path string) error {
 	}
 	now := in.now()
 	for _, e := range cache.Servers {
-		if !e.Addr.IsValid() || e.Addr.Zone() != "" || !e.Until.After(now) {
+		if !e.Addr.IsValid() || e.Addr.Zone() != "" || e.Fails < 0 || e.Fails > len(encryptedBackoff) {
 			continue
 		}
 		var p proto
@@ -90,12 +92,28 @@ func (in *infra) loadEncryptedCache(path string) error {
 		default:
 			continue
 		}
-		state, ttl := encryptedResult(e.OK)
-		if e.Until.Sub(now) > ttl {
-			continue
+		t := encryptedTransport{state: encryptedOK, until: e.Until, fails: e.Fails}
+		if e.OK {
+			if e.Fails > 1 || e.Until.Sub(now) > encryptedOKDuration {
+				continue
+			}
+		} else {
+			if t.fails == 0 {
+				if !t.until.After(now) {
+					continue
+				}
+				t.fails = 1
+				t.until = t.until.Add(encryptedBackoff[0] - legacyEncryptedFailTTL)
+				in.encryptedDirty.Store(true)
+			}
+			if t.until.Sub(now) > encryptedBackoff[t.fails-1] {
+				continue
+			}
+			t.state = encryptedFailed
 		}
-		t := in.get(e.Addr).transport(p)
-		t.state, t.until = state, e.Until
+		if t.retain(now) {
+			*in.get(e.Addr).transport(p) = t
+		}
 	}
 	return nil
 }
@@ -112,8 +130,11 @@ func (in *infra) encryptedSnapshot() encryptedCache {
 			if s.encrypted != nil {
 				for j, protocol := range [...]string{"dot", "doq"} {
 					t := &s.encrypted[j]
-					if t.state != encryptedUnknown && now.Before(t.until) {
-						cache.Servers = append(cache.Servers, encryptedServer{Addr: addr, Protocol: protocol, OK: t.state == encryptedOK, Until: t.until.UTC()})
+					if t.retain(now) {
+						cache.Servers = append(cache.Servers, encryptedServer{
+							Addr: addr, Protocol: protocol, OK: t.state == encryptedOK,
+							Fails: t.fails, Until: t.until.UTC(),
+						})
 					}
 				}
 			}

@@ -1057,7 +1057,7 @@ func (r *Resolver) exchangeOnce(ctx context.Context, addr netip.Addr, zone strin
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			r.infra.setEncrypted(r.infra.get(addr), p, false, 0)
+			r.infra.encryptedFailure(addr, choice)
 		}
 		if plan.ready[0].proto != protoUDP {
 			r.plaintextFallbacks.Add(1)

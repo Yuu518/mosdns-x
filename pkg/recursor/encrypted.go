@@ -15,6 +15,16 @@ const (
 	encryptedFailed
 )
 
+var encryptedBackoff = [...]time.Duration{
+	30 * time.Second,
+	time.Minute,
+	5 * time.Minute,
+	15 * time.Minute,
+	time.Hour,
+	6 * time.Hour,
+	24 * time.Hour,
+}
+
 type encryptedCounters struct {
 	queries      atomic.Uint64
 	success      atomic.Uint64
@@ -30,17 +40,20 @@ func (r *Resolver) encryptedCounters(p proto) *encryptedCounters {
 }
 
 type encryptedTransport struct {
-	state   encryptedState
-	until   time.Time
-	probing bool
+	state      encryptedState
+	fails      int
+	generation uint64
+	until      time.Time
+	probing    bool
 	rttStats
 }
 
 type transportChoice struct {
-	proto    proto
-	timeout  time.Duration
-	rtt      time.Duration
-	measured bool
+	generation uint64
+	proto      proto
+	timeout    time.Duration
+	rtt        time.Duration
+	measured   bool
 }
 
 type transportPlan struct {
@@ -56,8 +69,8 @@ func (s *serverInfo) transport(p proto) *encryptedTransport {
 }
 
 func (t *encryptedTransport) status(now time.Time) encryptedState {
-	if t.state != encryptedUnknown && !now.Before(t.until) {
-		*t = encryptedTransport{}
+	if !now.Before(t.until) {
+		return encryptedUnknown
 	}
 	return t.state
 }
@@ -73,7 +86,7 @@ func (s *serverInfo) plan(protocols []proto, now time.Time) transportPlan {
 				plan.probe[i] = p
 			}
 		case encryptedOK:
-			c := transportChoice{proto: p, timeout: 1500 * time.Millisecond, rtt: unknownRTT}
+			c := transportChoice{proto: p, generation: t.generation, timeout: 1500 * time.Millisecond, rtt: unknownRTT}
 			if !t.lastSample.IsZero() && now.Sub(t.lastSample) < rttLifetime {
 				c.rtt = t.srtt + 4*t.rttvar
 				if t.samples > 0 {
@@ -105,27 +118,58 @@ func (in *infra) encryptedSuccess(addr netip.Addr, p proto, key retryKey, rtt ti
 	s := in.get(addr)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.transport(p).observe(rtt, in.now())
+	t := s.transport(p)
+	if t.state == encryptedOK {
+		t.observe(rtt, in.now())
+		t.generation++
+		if t.fails != 0 {
+			t.fails = 0
+			in.encryptedDirty.Store(true)
+		}
+	}
 	delete(s.retries, key)
 }
 
-func encryptedResult(ok bool) (encryptedState, time.Duration) {
-	if ok {
-		return encryptedOK, encryptedOKDuration
+func (in *infra) encryptedFailure(addr netip.Addr, choice transportChoice) {
+	s := in.get(addr)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := s.transport(choice.proto)
+	if t.generation != choice.generation || t.state != encryptedOK {
+		return
 	}
-	return encryptedFailed, encryptedFailDuration
+	t.fail(in.now())
+	in.encryptedDirty.Store(true)
+}
+
+func (t *encryptedTransport) retain(now time.Time) bool {
+	return now.Before(t.until) || t.state == encryptedFailed && now.Sub(t.until) < encryptedRetryHistory
+}
+
+func (t *encryptedTransport) fail(now time.Time) {
+	t.generation++
+	if !t.retain(now) {
+		t.fails = 0
+	}
+	t.fails = min(t.fails+1, len(encryptedBackoff))
+	if t.fails == 1 && t.status(now) == encryptedOK {
+		return
+	}
+	t.state = encryptedFailed
+	t.until = now.Add(encryptedBackoff[t.fails-1])
 }
 
 func (in *infra) setEncrypted(s *serverInfo, p proto, ok bool, probeRTT time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.transport(p)
-	state, ttl := encryptedResult(ok)
 	now := in.now()
-	*t = encryptedTransport{state: state, until: now.Add(ttl)}
 	if ok {
+		*t = encryptedTransport{state: encryptedOK, until: now.Add(encryptedOKDuration), generation: t.generation + 1}
 		t.srtt = probeRTT
 		t.lastSample = now
+	} else {
+		t.fail(now)
 	}
 	in.encryptedDirty.Store(true)
 }

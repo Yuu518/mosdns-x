@@ -3,6 +3,7 @@ package recursor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"testing"
@@ -61,12 +62,13 @@ func checkEncryptedFailover(t *testing.T) {
 	s.doqBreak = true
 	ask("second", protoDoQ, protoDoT)
 	s.dotBreak = true
-	ask("third", protoDoT, protoUDP)
+	ask("third", protoDoQ, protoDoT, protoUDP)
+	ask("fourth", protoDoT, protoUDP)
 	ask("last", protoUDP)
 	after := r.Stats()
-	if after.DoTQueries-before.DoTQueries != 2 || after.DoQQueries-before.DoQQueries != 2 ||
+	if after.DoTQueries-before.DoTQueries != 3 || after.DoQQueries-before.DoQQueries != 3 ||
 		after.DoTSuccesses-before.DoTSuccesses != 1 || after.DoQSuccesses-before.DoQSuccesses != 1 ||
-		after.PlaintextFallbacks-before.PlaintextFallbacks != 1 || after.UpstreamResponses-before.UpstreamResponses != 4 ||
+		after.PlaintextFallbacks-before.PlaintextFallbacks != 2 || after.UpstreamResponses-before.UpstreamResponses != 5 ||
 		after.EncryptedRatio != float64(after.DoTSuccesses+after.DoQSuccesses)/float64(after.UpstreamResponses) {
 		t.Fatalf("before %+v after %+v", before, after)
 	}
@@ -181,4 +183,75 @@ func TestEncryptedZeroProbeRTT(t *testing.T) {
 	if got := r.infra.plan(a).ready[0].proto; got != protoDoQ {
 		t.Fatalf("zero duration probe treated as unknown: %v", got)
 	}
+}
+
+func TestEncryptedProbeBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		r := e.resolver(encryptedOn)
+		a := netip.MustParseAddr(addrInsecure)
+		server := e.net.server(addrInsecure)
+		server.doq = true
+		n := 0
+		ask := func(after time.Duration, wantProbes int) {
+			t.Helper()
+			e.clock.Advance(after)
+			e.net.reset()
+			n++
+			resolve(t, r, query(fmt.Sprintf("retry%d.insecure.com.", n), dns.TypeA, false))
+			synctest.Wait()
+			got := e.net.count(func(q fakeQuery) bool { return q.addr == a && q.proto == protoDoT && q.qtype == dns.TypeSOA })
+			if got != wantProbes {
+				t.Fatalf("query %d after %v: got %d DoT probes, want %d", n, after, got, wantProbes)
+			}
+			if n > 1 && e.net.count(func(q fakeQuery) bool { return q.addr == a && q.proto == protoDoQ && q.qtype == dns.TypeA }) != 1 {
+				t.Fatalf("DoT failure affected DoQ on query %d", n)
+			}
+		}
+		ask(0, 1)
+		for _, delay := range []time.Duration{30 * time.Second, time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour, 6 * time.Hour, 24 * time.Hour} {
+			ask(delay-time.Second, 0)
+			ask(time.Second, 1)
+		}
+		server.dot = true
+		ask(24*time.Hour-time.Second, 0)
+		ask(time.Second, 1)
+		if r.Stats().DoTProbeSuccesses != 1 {
+			t.Fatal("DoT failed to recover")
+		}
+	})
+}
+
+func TestConcurrentEncryptedTimeouts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		s := e.net.server(addrInsecure)
+		s.dot = true
+		r := e.resolver(dotOn)
+		resolve(t, r, query("www.insecure.com.", dns.TypeA, false))
+		synctest.Wait()
+		e.net.add(addrInsecure, &fakeServer{timeout: true})
+		const clients = 8
+		errs := make(chan error, clients)
+		for i := range clients {
+			go func() {
+				_, err := r.Resolve(t.Context(), query(fmt.Sprintf("burst%d.insecure.com.", i), dns.TypeA, false))
+				errs <- err
+			}()
+		}
+		synctest.Wait()
+		e.net.add(addrInsecure, s)
+		for range clients {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if stats := r.Stats(); stats.DoTQueries != clients || stats.PlaintextFallbacks != clients {
+			t.Fatalf("unexpected fallback counts: %+v", stats)
+		}
+		resolve(t, r, query("retry.insecure.com.", dns.TypeA, false))
+		if r.Stats().DoTSuccesses != 1 {
+			t.Fatal("concurrent failures disabled the next DoT attempt")
+		}
+	})
 }

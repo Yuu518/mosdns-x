@@ -29,7 +29,7 @@ const (
 	backoffAfterFails     = 4
 	backoffDuration       = time.Minute
 	encryptedOKDuration   = 3 * 24 * time.Hour
-	encryptedFailDuration = 24 * time.Hour
+	encryptedRetryHistory = 24 * time.Hour
 	encryptedPreference   = 25 * time.Millisecond
 	infraSize             = 8192
 )

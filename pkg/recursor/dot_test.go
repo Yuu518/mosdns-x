@@ -81,9 +81,24 @@ func TestDoTFallbackOnFailure(t *testing.T) {
 	if len(answerOf(resp, dns.TypeA)) != 1 {
 		t.Fatalf("unexpected response %v", resp)
 	}
-	if r.infra.status(ex, protoDoT) != encryptedFailed {
-		t.Fatal("dot failure not recorded")
+	if r.Stats().PlaintextFallbacks != 1 {
+		t.Fatal("missing plaintext fallback")
 	}
+	ask := func(name string, broken bool, want int) {
+		t.Helper()
+		srv.dotBreak = broken
+		e.net.reset()
+		q := query(name+".example.com.", dns.TypeA, false)
+		q.CheckingDisabled = true
+		resolve(t, r, q)
+		if n := e.net.count(func(q fakeQuery) bool { return q.addr == ex && q.proto == protoDoT && q.qtype == dns.TypeA }); n != want {
+			t.Fatalf("%s: got %d DoT attempts, want %d", name, n, want)
+		}
+	}
+	ask("recovered", false, 1)
+	ask("first-failure", true, 1)
+	ask("second-failure", true, 1)
+	ask("suppressed", false, 0)
 }
 
 func TestDoTDisabledByDefault(t *testing.T) {
