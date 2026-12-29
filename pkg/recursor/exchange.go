@@ -13,8 +13,8 @@ import (
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
 
-	"github.com/pmkol/mosdns-x/pkg/concurrent_lru"
 	"github.com/pmkol/mosdns-x/pkg/dnsutils"
+	"github.com/pmkol/mosdns-x/pkg/lru"
 	"github.com/pmkol/mosdns-x/pkg/pool"
 	D "github.com/pmkol/mosdns-x/pkg/upstream/dialer"
 	"github.com/pmkol/mosdns-x/pkg/upstream/transport"
@@ -29,11 +29,11 @@ const (
 )
 
 const (
-	dnsPort          = 53
-	dotPort          = 853
-	dotTransportsMax = 256
-	dotIdleTimeout   = 10 * time.Second
-	probeTimeout     = 4 * time.Second
+	dnsPort             = 53
+	dotPort             = 853
+	streamTransportsMax = 256
+	streamIdleTimeout   = 10 * time.Second
+	probeTimeout        = 4 * time.Second
 )
 
 var errMismatch = errors.New("recursor: response does not match the query")
@@ -44,14 +44,20 @@ type exchanger interface {
 	close() error
 }
 
+type streamKey struct {
+	addr  netip.Addr
+	proto proto
+}
+
 type netExchanger struct {
 	dialer  D.Dialer
 	logger  *zap.Logger
 	port    uint16
 	dotPort uint16
 
-	mu   sync.Mutex
-	dots *concurrent_lru.ConcurrentLRU[netip.Addr, *transport.Transport]
+	mu      sync.Mutex
+	closed  bool
+	streams *lru.LRU[streamKey, *transport.Transport]
 }
 
 func newNetExchanger(d D.Dialer, logger *zap.Logger) *netExchanger {
@@ -60,7 +66,7 @@ func newNetExchanger(d D.Dialer, logger *zap.Logger) *netExchanger {
 		logger:  logger,
 		port:    dnsPort,
 		dotPort: dotPort,
-		dots: concurrent_lru.NewConecurrentLRU[netip.Addr, *transport.Transport](dotTransportsMax, func(_ netip.Addr, t *transport.Transport) {
+		streams: lru.NewLRU[streamKey, *transport.Transport](streamTransportsMax, func(_ streamKey, t *transport.Transport) {
 			t.Close()
 		}),
 	}
@@ -76,10 +82,8 @@ func matchResponse(q, r *dns.Msg) bool {
 
 func (e *netExchanger) exchange(ctx context.Context, addr netip.Addr, q *dns.Msg, p proto) (*dns.Msg, error) {
 	switch p {
-	case protoTCP:
-		return e.exchangeTCP(ctx, addr, q)
-	case protoDoT:
-		return e.exchangeDoT(ctx, addr, q)
+	case protoTCP, protoDoT:
+		return e.exchangeStream(ctx, streamKey{addr, p}, q)
 	}
 	return e.exchangeUDP(ctx, addr, q)
 }
@@ -127,36 +131,6 @@ func (e *netExchanger) exchangeUDP(ctx context.Context, addr netip.Addr, q *dns.
 	}
 }
 
-func (e *netExchanger) exchangeTCP(ctx context.Context, addr netip.Addr, q *dns.Msg) (*dns.Msg, error) {
-	c, err := e.dialer.DialContext(ctx, "tcp", netip.AddrPortFrom(addr, e.port).String())
-	if err != nil {
-		return nil, err
-	}
-	defer c.Close()
-	stop := bindContext(ctx, c)
-	defer stop()
-
-	if _, err := dnsutils.WriteMsgToTCP(c, q); err != nil {
-		return nil, err
-	}
-	for {
-		r, _, err := dnsutils.ReadMsgFromTCP(c)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, err
-		}
-		if r.Id != q.Id {
-			continue
-		}
-		if !matchResponse(q, r) {
-			return nil, errMismatch
-		}
-		return r, nil
-	}
-}
-
 func (e *netExchanger) dialTLS(ctx context.Context, addr netip.Addr) (net.Conn, error) {
 	c, err := e.dialer.DialContext(ctx, "tcp", netip.AddrPortFrom(addr, e.dotPort).String())
 	if err != nil {
@@ -174,32 +148,38 @@ func (e *netExchanger) dialTLS(ctx context.Context, addr netip.Addr) (net.Conn, 
 	return tc, nil
 }
 
-func (e *netExchanger) dotTransport(addr netip.Addr) (*transport.Transport, error) {
+func (e *netExchanger) streamTransport(key streamKey) (*transport.Transport, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if t, ok := e.dots.Get(addr); ok {
+	if e.closed {
+		return nil, errClosed
+	}
+	if t, ok := e.streams.Get(key); ok {
 		return t, nil
 	}
 	t, err := transport.NewTransport(transport.Opts{
 		Logger: e.logger,
 		DialFunc: func(ctx context.Context) (net.Conn, error) {
-			return e.dialTLS(ctx, addr)
+			if key.proto == protoDoT {
+				return e.dialTLS(ctx, key.addr)
+			}
+			return e.dialer.DialContext(ctx, "tcp", netip.AddrPortFrom(key.addr, e.port).String())
 		},
 		WriteFunc:      dnsutils.WriteMsgToTCP,
 		ReadFunc:       dnsutils.ReadMsgFromTCP,
-		IdleTimeout:    dotIdleTimeout,
+		IdleTimeout:    streamIdleTimeout,
 		EnablePipeline: true,
 		MaxConns:       2,
 	})
 	if err != nil {
 		return nil, err
 	}
-	e.dots.Add(addr, t)
+	e.streams.Add(key, t)
 	return t, nil
 }
 
-func (e *netExchanger) exchangeDoT(ctx context.Context, addr netip.Addr, q *dns.Msg) (*dns.Msg, error) {
-	t, err := e.dotTransport(addr)
+func (e *netExchanger) exchangeStream(ctx context.Context, key streamKey, q *dns.Msg) (*dns.Msg, error) {
+	t, err := e.streamTransport(key)
 	if err != nil {
 		return nil, err
 	}
@@ -224,6 +204,7 @@ func (e *netExchanger) probeDoT(ctx context.Context, addr netip.Addr) error {
 func (e *netExchanger) close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.dots.Clean(func(netip.Addr, *transport.Transport) bool { return true })
+	e.closed = true
+	e.streams.Clean(func(streamKey, *transport.Transport) bool { return true })
 	return nil
 }

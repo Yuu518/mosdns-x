@@ -22,38 +22,43 @@ import (
 )
 
 const (
-	defaultCacheSize  = 32768
-	sharedTimeout     = 10 * time.Second
-	queryBudget       = 200
-	maxReferrals      = 30
-	maxCNAMEChain     = 12
-	maxDepth          = 6
-	maxServersPerStep = 5
-	maxMinimizeSteps  = 10
-	validationBudget  = 16
-	ednsSize          = 1232
-	maxDoTProbes      = 16
-	maxHedges         = 32
-	maxTargets        = 64
-	maxDPTargets      = 16
-	maxTargetNX       = 5
-	maxTargetNXParent = 10
-	maxNSHosts        = 20
-	emptyNoDataRetry  = 2
-	dnssecLameDetect  = 4
-	minimiseOneLab    = 4
-	minimiseTimeouts  = 3
-	maxValRestarts    = 5
-	maxPrefetches     = 32
+	defaultCacheSize    = 32768
+	defaultMaxQueries   = 1024
+	defaultMaxExchanges = 2048
+	maxWaiters          = 256
+	sharedTimeout       = 10 * time.Second
+	queryBudget         = 200
+	maxReferrals        = 30
+	maxCNAMEChain       = 12
+	maxDepth            = 6
+	maxServersPerStep   = 5
+	maxMinimizeSteps    = 10
+	validationBudget    = 16
+	ednsSize            = 1232
+	maxDoTProbes        = 16
+	maxHedges           = 32
+	maxTargets          = 64
+	maxDPTargets        = 16
+	maxTargetNX         = 5
+	maxTargetNXParent   = 10
+	maxNSHosts          = 20
+	emptyNoDataRetry    = 2
+	dnssecLameDetect    = 4
+	minimiseOneLab      = 4
+	minimiseTimeouts    = 3
+	maxValRestarts      = 5
+	maxPrefetches       = 32
 )
 
 var (
 	errNoRootHints   = errors.New("recursor: no root hints")
 	errNoTrustAnchor = errors.New("recursor: no root trust anchor")
+	errOverloaded    = errors.New("recursor: concurrent query limit reached")
 	errBudget        = errors.New("recursor: query budget exhausted")
 	errDepth         = errors.New("recursor: dependency too deep")
 	errLoop          = errors.New("recursor: dependency loop")
 	errNoServers     = errors.New("recursor: no server responded")
+	errServFail      = errors.New("recursor: SERVFAIL")
 	errNoAddrs       = errors.New("recursor: no usable name server address")
 	errReferrals     = errors.New("recursor: too many referrals")
 	errCNAMEChain    = errors.New("recursor: cname chain too long or looped")
@@ -77,22 +82,25 @@ func (r *Resolver) recoverPanic(err *error) {
 }
 
 type Opts struct {
-	Dialer           D.Dialer
-	RootHints        []dns.RR
-	TrustAnchors     []dns.RR
-	DisableDNSSEC    bool
-	DisableQNameMin  bool
-	NoIPv4           bool
-	NoIPv6           bool
-	CacheSize        int
-	LocalRoot        bool
-	LocalRootSource  string
-	LocalRootFile    string
-	OpportunisticDoT bool
-	Prefetch         bool
-	PrefetchKey      bool
-	AutoTrustFile    string
-	Logger           *zap.Logger
+	Dialer                 D.Dialer
+	RootHints              []dns.RR
+	TrustAnchors           []dns.RR
+	DisableDNSSEC          bool
+	DisableQNameMin        bool
+	NoIPv4                 bool
+	NoIPv6                 bool
+	CacheSize              int
+	CacheMaxBytes          int64
+	MaxConcurrentQueries   int
+	MaxConcurrentExchanges int
+	LocalRoot              bool
+	LocalRootSource        string
+	LocalRootFile          string
+	OpportunisticDoT       bool
+	Prefetch               bool
+	PrefetchKey            bool
+	AutoTrustFile          string
+	Logger                 *zap.Logger
 
 	exchanger           exchanger
 	now                 func() time.Time
@@ -102,24 +110,33 @@ type Opts struct {
 }
 
 type Stats struct {
-	Queries          uint64
-	Errors           uint64
-	UpstreamQueries  uint64
-	CoalescedQueries uint64
-	UpstreamTimeouts uint64
-	UpstreamRetries  uint64
-	HedgedQueries    uint64
-	IPv4Fallbacks    uint64
-	IPv6Fallbacks    uint64
-	DoTQueries       uint64
-	CacheHits        uint64
-	Secure           uint64
-	Insecure         uint64
-	Bogus            uint64
-	Synthesized      uint64
-	Prefetches       uint64
-	CacheSize        int
-	LocalRootSerial  uint32
+	Queries            uint64
+	Errors             uint64
+	UpstreamQueries    uint64
+	CoalescedQueries   uint64
+	CoalescedExchanges uint64
+	FailureCacheHits   uint64
+	Overloaded         uint64
+	ActiveQueries      int64
+	ActiveExchanges    int64
+	RecoveryProbes     uint64
+	MinimizedHits      uint64
+	UpstreamTimeouts   uint64
+	UpstreamRetries    uint64
+	HedgedQueries      uint64
+	IPv4Fallbacks      uint64
+	IPv6Fallbacks      uint64
+	DoTQueries         uint64
+	CacheHits          uint64
+	Secure             uint64
+	Insecure           uint64
+	Bogus              uint64
+	Synthesized        uint64
+	Prefetches         uint64
+	CacheSize          int
+	CacheBytes         int64
+	CacheEvictions     uint64
+	LocalRootSerial    uint32
 }
 
 type Resolver struct {
@@ -135,7 +152,8 @@ type Resolver struct {
 	auto    *autoTrust
 
 	pendingMu   sync.Mutex
-	pending     map[string]*pendingQuery
+	pending     pendingGroup[string, answer]
+	exchanges   pendingGroup[exchangeKey, dns.Msg]
 	ctx         context.Context
 	cancel      context.CancelFunc
 	wg          sync.WaitGroup
@@ -144,22 +162,25 @@ type Resolver struct {
 	prefetchSem chan struct{}
 	prefetching sync.Map
 
-	queries   atomic.Uint64
-	errs      atomic.Uint64
-	upstream  atomic.Uint64
-	coalesced atomic.Uint64
-	timeouts  atomic.Uint64
-	retries   atomic.Uint64
-	hedges    atomic.Uint64
-	fallback4 atomic.Uint64
-	fallback6 atomic.Uint64
-	dotQs     atomic.Uint64
-	cacheHits atomic.Uint64
-	secure    atomic.Uint64
-	insecure  atomic.Uint64
-	bogus     atomic.Uint64
-	synth     atomic.Uint64
-	prefetchs atomic.Uint64
+	queries     atomic.Uint64
+	errs        atomic.Uint64
+	upstream    atomic.Uint64
+	overloaded  atomic.Uint64
+	failureHits atomic.Uint64
+	minimized   atomic.Uint64
+	recoveries  atomic.Uint64
+	timeouts    atomic.Uint64
+	retries     atomic.Uint64
+	hedges      atomic.Uint64
+	fallback4   atomic.Uint64
+	fallback6   atomic.Uint64
+	dotQs       atomic.Uint64
+	cacheHits   atomic.Uint64
+	secure      atomic.Uint64
+	insecure    atomic.Uint64
+	bogus       atomic.Uint64
+	synth       atomic.Uint64
+	prefetchs   atomic.Uint64
 }
 
 func New(opts Opts) (*Resolver, error) {
@@ -171,6 +192,12 @@ func New(opts Opts) (*Resolver, error) {
 	}
 	if opts.CacheSize <= 0 {
 		opts.CacheSize = defaultCacheSize
+	}
+	if opts.MaxConcurrentQueries <= 0 {
+		opts.MaxConcurrentQueries = defaultMaxQueries
+	}
+	if opts.MaxConcurrentExchanges <= 0 {
+		opts.MaxConcurrentExchanges = defaultMaxExchanges
 	}
 	if opts.NoIPv4 && opts.NoIPv6 {
 		return nil, errors.New("recursor: both ipv4 and ipv6 are disabled")
@@ -214,13 +241,15 @@ func New(opts Opts) (*Resolver, error) {
 		infra:       newInfra(opts.now),
 		hints:       hints,
 		anchors:     anchors,
-		pending:     make(map[string]*pendingQuery),
+		pending:     pendingGroup[string, answer]{limit: int64(opts.MaxConcurrentQueries)},
+		exchanges:   pendingGroup[exchangeKey, dns.Msg]{limit: int64(opts.MaxConcurrentExchanges)},
 		ctx:         ctx,
 		cancel:      cancel,
 		probeSem:    make(chan struct{}, maxDoTProbes),
 		hedgeSem:    make(chan struct{}, maxHedges),
 		prefetchSem: make(chan struct{}, maxPrefetches),
 	}
+	r.cache.mem.limit = opts.CacheMaxBytes
 	if opts.AutoTrustFile != "" && !opts.DisableDNSSEC {
 		a, err := newAutoTrust(opts.AutoTrustFile, anchors, opts.Logger)
 		if err != nil {
@@ -248,23 +277,32 @@ func (r *Resolver) Close() error {
 
 func (r *Resolver) Stats() Stats {
 	s := Stats{
-		Queries:          r.queries.Load(),
-		Errors:           r.errs.Load(),
-		UpstreamQueries:  r.upstream.Load(),
-		CoalescedQueries: r.coalesced.Load(),
-		UpstreamTimeouts: r.timeouts.Load(),
-		UpstreamRetries:  r.retries.Load(),
-		HedgedQueries:    r.hedges.Load(),
-		IPv4Fallbacks:    r.fallback4.Load(),
-		IPv6Fallbacks:    r.fallback6.Load(),
-		DoTQueries:       r.dotQs.Load(),
-		CacheHits:        r.cacheHits.Load(),
-		Secure:           r.secure.Load(),
-		Insecure:         r.insecure.Load(),
-		Bogus:            r.bogus.Load(),
-		Synthesized:      r.synth.Load(),
-		Prefetches:       r.prefetchs.Load(),
-		CacheSize:        r.cache.len(),
+		Queries:            r.queries.Load(),
+		Errors:             r.errs.Load(),
+		UpstreamQueries:    r.upstream.Load(),
+		CoalescedQueries:   r.pending.joined.Load(),
+		CoalescedExchanges: r.exchanges.joined.Load(),
+		Overloaded:         r.overloaded.Load(),
+		FailureCacheHits:   r.failureHits.Load(),
+		ActiveQueries:      r.pending.active.Load(),
+		ActiveExchanges:    r.exchanges.active.Load(),
+		RecoveryProbes:     r.recoveries.Load(),
+		MinimizedHits:      r.minimized.Load(),
+		UpstreamTimeouts:   r.timeouts.Load(),
+		UpstreamRetries:    r.retries.Load(),
+		HedgedQueries:      r.hedges.Load(),
+		IPv4Fallbacks:      r.fallback4.Load(),
+		IPv6Fallbacks:      r.fallback6.Load(),
+		DoTQueries:         r.dotQs.Load(),
+		CacheHits:          r.cacheHits.Load(),
+		Secure:             r.secure.Load(),
+		Insecure:           r.insecure.Load(),
+		Bogus:              r.bogus.Load(),
+		Synthesized:        r.synth.Load(),
+		Prefetches:         r.prefetchs.Load(),
+		CacheSize:          r.cache.len(),
+		CacheBytes:         r.cache.mem.bytes.Load(),
+		CacheEvictions:     r.cache.mem.evictions.Load(),
 	}
 	if r.local != nil {
 		s.LocalRootSerial = r.local.serial()
@@ -277,6 +315,7 @@ func (r *Resolver) dnssecEnabled() bool {
 }
 
 type reqShared struct {
+	background   bool
 	budget       atomic.Int64
 	targetNX     atomic.Int32
 	parentNS     atomic.Bool
@@ -350,13 +389,17 @@ func (sh *reqShared) takeBogus() ([]string, []netip.Addr) {
 }
 
 type reqState struct {
+	alias      bool
+	failureKey string
+	cacheOnly  bool
 	*reqShared
-	depth    int
-	stack    map[string]bool
-	avoid    map[netip.Addr]bool
-	ecs      *dns.EDNS0_SUBNET
-	validate bool
-	noWait   bool
+	depth        int
+	stack        map[string]bool
+	avoid        map[netip.Addr]bool
+	ecs          *dns.EDNS0_SUBNET
+	validate     bool
+	noWait       bool
+	intermediate []lookupResult
 }
 
 func newReqState(validate bool, ecs *dns.EDNS0_SUBNET, avoid map[netip.Addr]bool) *reqState {
@@ -381,11 +424,11 @@ func (st *reqState) initShared() {
 func (st *reqState) fork() *reqState {
 	c := *st
 	c.stack = maps.Clone(st.stack)
+	c.intermediate = nil
 	return &c
 }
 
 type answer struct {
-	shared bool
 	rcode  int
 	answer []dns.RR
 	ns     []dns.RR
@@ -439,92 +482,58 @@ func (r *Resolver) Resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 		ecs = &c
 	}
 
+	if a := r.cachedAnswer(name, question.Qtype, validate, ecs); a != nil {
+		return r.buildResponse(q, a, validate, false), nil
+	}
 	key := name + "|" + strconv.Itoa(int(question.Qtype)) + "|" + strconv.FormatBool(validate)
 	if ecs != nil {
-		key += "|" + ecs.String()
+		key += "|" + ecsKey(ecs)
 	}
-	a, err := r.resolveShared(ctx, key, func(shared context.Context) (*answer, error) {
-		return r.resolveTop(shared, name, question.Qtype, validate, ecs)
+	a, shared, err := r.pending.join(ctx, r, key, false, func(shared context.Context) (*answer, error) {
+		return r.resolveTop(shared, name, question.Qtype, validate, ecs, key)
 	})
+	if err == errOverloaded {
+		a, err = r.resolveTop(ctx, name, question.Qtype, validate, ecs, "")
+		if err == errOverloaded {
+			r.overloaded.Add(1)
+		}
+	}
 	if err != nil {
 		r.errs.Add(1)
 		return nil, err
 	}
-	return r.buildResponse(q, a, validate), nil
+	return r.buildResponse(q, a, validate, shared), nil
 }
 
-type pendingQuery struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	answer  *answer
-	err     error
+func (r *Resolver) cachedAnswer(name string, qtype uint16, validate bool, ecs *dns.EDNS0_SUBNET) *answer {
+	res := r.fromCache(name, qtype, ecs != nil)
+	if res == nil || res.neg == nil && res.sets[0].rtype != qtype {
+		return nil
+	}
+	sec := secUnchecked
+	if validate {
+		if r.cache.getBogus(name, qtype) != nil {
+			return nil
+		}
+		sec = res.security()
+		switch sec {
+		case secSecure:
+			r.secure.Add(1)
+		case secInsecure:
+			r.insecure.Add(1)
+		default:
+			return nil
+		}
+	}
+	if r.opts.Prefetch {
+		r.maybePrefetch(res, name, qtype, ecs)
+	}
+	r.cacheHits.Add(1)
+	return r.assemble(res, sec, 0)
 }
 
-func (r *Resolver) resolveShared(ctx context.Context, key string, resolve func(context.Context) (*answer, error)) (*answer, error) {
-	r.pendingMu.Lock()
-	if r.ctx.Err() != nil {
-		r.pendingMu.Unlock()
-		return nil, errClosed
-	}
-	if err := ctx.Err(); err != nil {
-		r.pendingMu.Unlock()
-		return nil, err
-	}
-	call := r.pending[key]
-	if call == nil {
-		shared, cancel := context.WithTimeout(r.ctx, sharedTimeout)
-		call = &pendingQuery{done: make(chan struct{}), cancel: cancel}
-		r.pending[key] = call
-		r.wg.Add(1)
-		go r.runQuery(shared, key, call, resolve)
-	} else if key != "prime" {
-		r.coalesced.Add(1)
-	}
-	call.waiters++
-	r.pendingMu.Unlock()
-
-	select {
-	case <-ctx.Done():
-		r.pendingMu.Lock()
-		if r.pending[key] == call {
-			call.waiters--
-			if call.waiters == 0 {
-				delete(r.pending, key)
-				call.cancel()
-			}
-		}
-		r.pendingMu.Unlock()
-		return nil, ctx.Err()
-	case <-call.done:
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if r.ctx.Err() != nil {
-			return nil, errClosed
-		}
-		return call.answer, call.err
-	}
-}
-
-func (r *Resolver) runQuery(ctx context.Context, key string, call *pendingQuery, resolve func(context.Context) (*answer, error)) {
-	defer r.wg.Done()
-	defer call.cancel()
-	defer func() {
-		r.pendingMu.Lock()
-		if r.pending[key] == call {
-			delete(r.pending, key)
-		}
-		if call.answer != nil {
-			call.answer.shared = call.waiters > 1
-		}
-		r.pendingMu.Unlock()
-		close(call.done)
-	}()
-	defer r.recoverPanic(&call.err)
-	if call.err = ctx.Err(); call.err == nil {
-		call.answer, call.err = resolve(ctx)
-	}
+func ecsKey(ecs *dns.EDNS0_SUBNET) string {
+	return strconv.Itoa(int(ecs.Family)) + "|" + ecs.String()
 }
 
 func isDNSSECType(t uint16) bool {
@@ -535,7 +544,7 @@ func isDNSSECType(t uint16) bool {
 	return false
 }
 
-func (r *Resolver) buildResponse(q *dns.Msg, a *answer, validate bool) *dns.Msg {
+func (r *Resolver) buildResponse(q *dns.Msg, a *answer, validate, shared bool) *dns.Msg {
 	resp := new(dns.Msg)
 	resp.SetReply(q)
 	resp.RecursionAvailable = true
@@ -549,7 +558,7 @@ func (r *Resolver) buildResponse(q *dns.Msg, a *answer, validate bool) *dns.Msg 
 		return isDNSSECType(t) && t != qtype
 	}
 	section := func(rrs []dns.RR) []dns.RR {
-		if !a.shared {
+		if !shared {
 			if do {
 				return rrs
 			}
@@ -586,7 +595,7 @@ func (r *Resolver) buildResponse(q *dns.Msg, a *answer, validate bool) *dns.Msg 
 	return resp
 }
 
-func (r *Resolver) resolveTop(ctx context.Context, name string, qtype uint16, validate bool, ecs *dns.EDNS0_SUBNET) (*answer, error) {
+func (r *Resolver) resolveTop(ctx context.Context, name string, qtype uint16, validate bool, ecs *dns.EDNS0_SUBNET, key string) (*answer, error) {
 	if validate {
 		if b := r.cache.getBogus(name, qtype); b != nil {
 			r.bogus.Add(1)
@@ -594,12 +603,15 @@ func (r *Resolver) resolveTop(ctx context.Context, name string, qtype uint16, va
 		}
 	}
 	st := newReqStateShared(nil, validate, ecs, nil)
+	st.cacheOnly = key == ""
+	st.failureKey = key
 	for attempt := 0; ; attempt++ {
 		ch, err := r.resolveChain(ctx, st, name, qtype, true)
 		if err != nil {
 			return nil, err
 		}
 		if !validate {
+			r.storeIntermediates(st)
 			return r.assemble(ch, secUnchecked, 0), nil
 		}
 		sec, ede, err := r.validateChain(ctx, st, ch)
@@ -610,6 +622,9 @@ func (r *Resolver) resolveTop(ctx context.Context, name string, qtype uint16, va
 			return nil, err
 		}
 		if sec == secBogus {
+			if st.cacheOnly {
+				return nil, errOverloaded
+			}
 			st.initShared()
 			if attempt < maxValRestarts && !st.exhausted() {
 				next := r.purge(ch, st, st.avoid)
@@ -623,6 +638,7 @@ func (r *Resolver) resolveTop(ctx context.Context, name string, qtype uint16, va
 			r.logger.Debug("bogus answer", zap.String("name", name), zap.Uint16("qtype", qtype), zap.Uint16("ede", ede))
 			return &answer{rcode: dns.RcodeServerFailure, sec: secBogus, ede: ede, hasEDE: true}, nil
 		}
+		r.storeIntermediates(st)
 		if sec == secSecure {
 			r.secure.Add(1)
 		} else {
@@ -662,12 +678,12 @@ func (r *Resolver) purge(ch *chainResult, st *reqState, avoid map[netip.Addr]boo
 }
 
 func (r *Resolver) startPrefetch(name string, qtype uint16, ecs *dns.EDNS0_SUBNET, previous lookupResult) {
-	if r.ctx.Err() != nil {
+	if r.ctx.Err() != nil || r.busy() {
 		return
 	}
 	key := setKey(name, qtype)
 	if ecs != nil {
-		key += "|" + ecs.String()
+		key += "|" + ecsKey(ecs)
 	}
 	if _, loaded := r.prefetching.LoadOrStore(key, struct{}{}); loaded {
 		return
@@ -678,8 +694,16 @@ func (r *Resolver) startPrefetch(name string, qtype uint16, ecs *dns.EDNS0_SUBNE
 		r.prefetching.Delete(key)
 		return
 	}
-	r.prefetchs.Add(1)
+	r.pendingMu.Lock()
+	if r.ctx.Err() != nil {
+		r.pendingMu.Unlock()
+		r.prefetching.Delete(key)
+		<-r.prefetchSem
+		return
+	}
 	r.wg.Add(1)
+	r.pendingMu.Unlock()
+	r.prefetchs.Add(1)
 	go func() {
 		defer r.wg.Done()
 		defer func() { <-r.prefetchSem }()
@@ -688,6 +712,7 @@ func (r *Resolver) startPrefetch(name string, qtype uint16, ecs *dns.EDNS0_SUBNE
 		ctx, cancel := context.WithTimeout(r.ctx, sharedTimeout)
 		defer cancel()
 		st := newReqState(r.dnssecEnabled(), ecs, nil)
+		st.background = true
 		st.stack = map[string]bool{setKey(name, qtype): true}
 		res, err := r.iterate(ctx, st, name, qtype, ecs != nil)
 		if err != nil {

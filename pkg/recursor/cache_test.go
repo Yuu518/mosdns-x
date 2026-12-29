@@ -242,3 +242,161 @@ func TestAnswerPreservedOverGlue(t *testing.T) {
 		t.Fatal("expired answer prevented glue refresh")
 	}
 }
+
+func TestTransientFailureCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		r := e.resolver()
+		resolve(t, r, query("www.insecure.com.", dns.TypeA, false))
+		const name = "test.insecure.com."
+		q := query(name, dns.TypeA, false)
+		s := e.net.server(addrInsecure)
+		s.timeout = true
+		e.net.reset()
+		for range 3 {
+			if err := resolveErr(r, q); err == nil {
+				t.Fatal("expected failure")
+			}
+		}
+		if n := e.net.countTo(addrInsecure); n != 1 {
+			t.Fatalf("attempts: %d", n)
+		}
+		s.timeout = false
+		s.handler = func(*dns.Msg) *dns.Msg { return nil }
+		cd := q.Copy()
+		cd.CheckingDisabled = true
+		for _, other := range []*dns.Msg{cd, ecsQuery(name, dns.TypeA), query(name, dns.TypeAAAA, false)} {
+			for range 2 {
+				if err := resolveErr(r, other); err == nil {
+					t.Fatal("expected server failure")
+				}
+			}
+		}
+		if n := e.net.countTo(addrInsecure); n != 4 {
+			t.Fatalf("incorrect failure isolation: %d", n)
+		}
+		s.handler = nil
+		e.clock.Advance(time.Second)
+		if err := resolveErr(r, q); err == nil {
+			t.Fatal("failure expired too early")
+		}
+		e.clock.Advance(time.Second)
+		resolve(t, r, q)
+		if n := e.net.countTo(addrInsecure); n != 5 {
+			t.Fatalf("failed to refresh: %d", n)
+		}
+	})
+}
+
+func TestTransientFailureDoesNotHideSuccess(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver()
+	const name = "www.insecure.com."
+	s := e.net.server(addrInsecure)
+	s.handler = func(*dns.Msg) *dns.Msg { return nil }
+	q := query(name, dns.TypeA, false)
+	if err := resolveErr(r, q); err == nil {
+		t.Fatal("expected failure")
+	}
+	s.handler = nil
+	resolve(t, r, ecsQuery(name, dns.TypeA))
+	e.net.reset()
+	if len(resolve(t, r, q).Answer) == 0 || len(e.net.queries()) != 0 {
+		t.Fatal("failure hid a cached answer")
+	}
+}
+
+func TestCacheByteBudget(t *testing.T) {
+	e := newTestEnv(t)
+	const limit = 8192
+	r := e.resolver(func(o *Opts) { o.CacheMaxBytes = limit })
+	c := r.cache
+	end := r.now().Add(time.Hour)
+	for i := range 256 {
+		name := fmt.Sprintf("www%d.example.", i)
+		s := &rrset{name: name, rtype: dns.TypeTXT, trust: trustAnswer, expire: end, rrs: mustParseRRs(name + " 300 TXT text\n")}
+		c.putSet(s)
+		c.putParent(s)
+		c.putBogus(name, dns.TypeA, 1)
+		c.putNeg(&negative{name: name, qtype: dns.TypeAAAA, expire: end})
+		c.putKeys(name, &zoneSec{zone: name, expire: end})
+		if n := r.Stats().CacheBytes; n <= 0 || n > limit {
+			t.Fatalf("cache size %d", n)
+		}
+	}
+	if r.Stats().CacheEvictions == 0 {
+		t.Fatal("did not evict at byte limit")
+	}
+	e.clock.Advance(2 * time.Hour)
+	for i := range cacheShards {
+		c.cleanShard(i)
+	}
+	if n := r.Stats().CacheBytes; n != 0 {
+		t.Fatalf("cache retained %d bytes", n)
+	}
+}
+
+func TestCacheSharedBytes(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver()
+	c := r.cache
+	const name = "ns.example."
+	s := &rrset{name: name, rtype: dns.TypeA, trust: trustAnswer, expire: r.now().Add(time.Hour), rrs: mustParseRRs(name + " 300 A 192.0.2.1\n")}
+	c.putSet(s)
+	first := r.Stats().CacheBytes
+	c.putParent(s)
+	if n := r.Stats().CacheBytes; n <= first || n >= first*2 {
+		t.Fatalf("shared set counted incorrectly: %d => %d", first, n)
+	}
+	c.delSet(name, dns.TypeA)
+	for range 10 {
+		c.putParent(s)
+	}
+	if n := r.Stats().CacheBytes; n != first {
+		t.Fatalf("replacement changed accounting: %d => %d", first, n)
+	}
+	c.parent.Del(setKey(name, dns.TypeA))
+	if r.Stats().CacheBytes != 0 {
+		t.Fatal("last reference was not released")
+	}
+}
+
+func TestCacheDNSSECBytes(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver()
+	q := query("www.example.com.", dns.TypeTXT, true)
+	expectSecureNegative(t, resolve(t, r, q), dns.RcodeSuccess)
+	c := r.cache
+	if r.Stats().CacheBytes <= 0 || c.nsecs.Len() == 0 {
+		t.Fatal("missing cached NSEC data")
+	}
+	e.clock.Advance(25 * time.Hour)
+	for i := range cacheShards {
+		c.cleanShard(i)
+	}
+	if r.Stats().CacheBytes <= 0 {
+		t.Fatal("lost NSEC boundaries")
+	}
+	c.nsecs.Clean(func(string, *nsecZone) bool { return true })
+	if n := r.Stats().CacheBytes; n != 0 {
+		t.Fatalf("retained %d bytes", n)
+	}
+}
+
+func TestOversizedAnswerKeepsSmallEntries(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver(func(o *Opts) { o.CacheMaxBytes = 2048 })
+	c := r.cache
+	small := &rrset{name: "small.example.", rtype: dns.TypeA, trust: trustAnswer, expire: r.now().Add(time.Hour), rrs: mustParseRRs("small.example. 300 A 192.0.2.2\n")}
+	c.putSet(small)
+	large := &rrset{name: "large.example.", rtype: dns.TypeTXT, trust: trustAnswer, expire: small.expire}
+	for i := range 100 {
+		large.rrs = append(large.rrs, &dns.TXT{Hdr: dns.RR_Header{Name: large.name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 300}, Txt: []string{fmt.Sprint(i)}})
+	}
+	for range 5 {
+		c.putSet(large)
+	}
+	if c.getSet(small.name, small.rtype, trustAnswer) != small || c.getSet(large.name, large.rtype, trustAnswer) != nil || r.Stats().CacheSize != 1 {
+		t.Fatalf("oversized entry displaced small entry: %+v", r.Stats())
+	}
+}

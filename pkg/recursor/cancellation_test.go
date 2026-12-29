@@ -188,7 +188,7 @@ func TestSharedResolveClose(t *testing.T) {
 		if err := r.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if upstream.Err() != context.Canceled || len(r.pending) != 0 {
+		if upstream.Err() != context.Canceled || len(r.pending.calls) != 0 {
 			t.Fatal("resolver closed with an active query")
 		}
 		for _, result := range []<-chan error{done, waiter, resolveAsync(t.Context(), r, name)} {
@@ -234,5 +234,100 @@ func TestSharedTimeoutStats(t *testing.T) {
 		if after.Errors-before.Errors != 6 || after.CoalescedQueries-before.CoalescedQueries != 5 || after.UpstreamTimeouts-before.UpstreamTimeouts != 1 || after.UpstreamQueries-before.UpstreamQueries != 1 {
 			t.Fatalf("unexpected counters: before=%+v after=%+v", before, after)
 		}
+	})
+}
+
+func TestSharedAuthorityCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const name = "ns.example.org."
+		e := newTestEnv(t)
+		ex := &blockingExchange{fakeNet: e.net, name: name, started: make(chan context.Context, 4), release: make(chan struct{})}
+		r := e.resolver(func(o *Opts) { o.exchanger = ex; o.DisableDNSSEC = true })
+		addr := netip.MustParseAddr(addrExampleOrg)
+		sp := &step{zone: "example.org.", qn: name, qt: dns.TypeA}
+		send := func(ctx context.Context, st *reqShared) <-chan error {
+			done := make(chan error, 1)
+			go func() { _, err := r.send(ctx, st, sp, addr); done <- err }()
+			return done
+		}
+		first, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		st1, st2 := newReqShared(), newReqShared()
+		leader := send(first, st1)
+		upstream := <-ex.started
+		follower := send(t.Context(), st2)
+		synctest.Wait()
+		cancel()
+		if err := <-leader; err != context.Canceled {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if upstream.Err() != nil || len(ex.started) != 0 {
+			t.Fatal("upstream exchange was duplicated or canceled")
+		}
+		close(ex.release)
+		if err := <-follower; err != nil {
+			t.Fatal(err)
+		}
+		if st1.budget.Load() != queryBudget-1 || st2.budget.Load() != queryBudget-1 || r.Stats().UpstreamQueries != 1 {
+			t.Fatal("incorrect logical or physical accounting")
+		}
+	})
+}
+
+func TestRecursionLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const name = "busy.insecure.com."
+		e := newTestEnv(t)
+		ex := &blockingExchange{fakeNet: e.net, name: name, started: make(chan context.Context, 4), release: make(chan struct{})}
+		r := e.resolver(func(o *Opts) { o.exchanger = ex; o.MaxConcurrentQueries = 1 })
+		q := query("www.insecure.com.", dns.TypeA, false)
+		resolve(t, r, q)
+		first := resolveAsync(t.Context(), r, name)
+		<-ex.started
+		joined := resolveAsync(t.Context(), r, name)
+		synctest.Wait()
+		if len(resolve(t, r, q).Answer) == 0 {
+			t.Fatal("lost cache hit")
+		}
+		if err := <-resolveAsync(t.Context(), r, "other.insecure.com."); err != errOverloaded {
+			t.Fatalf("expected overload, got %v", err)
+		}
+		close(ex.release)
+		for _, done := range []<-chan error{first, joined} {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if stats := r.Stats(); stats.Overloaded != 1 || stats.CoalescedQueries != 1 {
+			t.Fatal(stats)
+		}
+		resolve(t, r, query("other.insecure.com.", dns.TypeA, false))
+	})
+}
+
+func TestExchangeLimitPreservesDelegation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const busy = "busy.insecure.com."
+		e := newTestEnv(t)
+		ex := &blockingExchange{fakeNet: e.net, name: busy, started: make(chan context.Context, 1), release: make(chan struct{})}
+		r := e.resolver(func(o *Opts) { o.exchanger = ex; o.MaxConcurrentExchanges = 1 })
+		resolve(t, r, query("www.noglue.com.", dns.TypeA, false))
+		resolve(t, r, query("www.insecure.com.", dns.TypeA, false))
+		r.cache.delSet("ns.example.org.", dns.TypeA)
+		r.cache.parent.Del(setKey("ns.example.org.", dns.TypeA))
+		first := resolveAsync(t.Context(), r, busy)
+		<-ex.started
+		if err := <-resolveAsync(t.Context(), r, "other.noglue.com."); err != errOverloaded {
+			t.Fatalf("unexpected result: %v", err)
+		}
+		if r.cache.getSet("noglue.com.", dns.TypeNS, trustAuthority) == nil {
+			t.Fatal("removed delegation while overloaded")
+		}
+		close(ex.release)
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+		resolve(t, r, query("other.noglue.com.", dns.TypeA, false))
 	})
 }

@@ -41,7 +41,7 @@ func TestECSFormErrFallback(t *testing.T) {
 		t.Fatalf("unexpected response %v", resp)
 	}
 	ins := netip.MustParseAddr(addrInsecure)
-	if !r.infra.noECS(ins) {
+	if !r.infra.noECS(ins, "insecure.com.") || r.infra.noECS(ins, "other.com.") {
 		t.Fatal("server not marked as not supporting ecs")
 	}
 	if e.net.count(func(q fakeQuery) bool { return q.addr == ins && q.edns && !q.ecs }) == 0 {

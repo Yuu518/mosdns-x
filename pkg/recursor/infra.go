@@ -22,7 +22,9 @@ const (
 	ednsDuration      = 15 * time.Minute
 	maxEDNSZones      = 64
 	maxLameZones      = 64
-	maxRetryTypes     = 16
+	maxRetryEntries   = 64
+	rttLifetime       = 15 * time.Minute
+	probeInterval     = 5 * time.Second
 	backoffAfterFails = 4
 	backoffDuration   = time.Minute
 	dotOKDuration     = 3 * 24 * time.Hour
@@ -43,20 +45,28 @@ type ednsState struct {
 	until time.Time
 }
 
+type retryKey struct {
+	zone  string
+	qtype uint16
+}
+
 type retryState struct {
-	rto   time.Duration
-	fails int
-	until time.Time
+	probeAt time.Time
+	probing bool
+	rto     time.Duration
+	fails   int
+	until   time.Time
 }
 
 type serverInfo struct {
 	mu         sync.Mutex
 	samples    int
+	lastSample time.Time
 	srtt       time.Duration
 	rttvar     time.Duration
-	retries    map[uint16]retryState
+	retries    map[retryKey]retryState
 	edns       map[string]ednsState
-	noECSUntil time.Time
+	noECSUntil map[string]time.Time
 	lame       map[string]time.Time
 	dot        dotState
 	dotUntil   time.Time
@@ -70,18 +80,18 @@ func (s *serverInfo) calcRTO() time.Duration {
 	return clampDuration(s.srtt+4*s.rttvar, minTimeout, maxTimeout)
 }
 
-func (s *serverInfo) retry(qtype uint16, now time.Time) retryState {
-	r, ok := s.retries[qtype]
+func (s *serverInfo) retry(key retryKey, now time.Time) retryState {
+	r, ok := s.retries[key]
 	if ok && !now.Before(r.until) {
-		delete(s.retries, qtype)
+		delete(s.retries, key)
 		return retryState{}
 	}
 	return r
 }
 
 func (s *serverInfo) selectionRTT(retry retryState) time.Duration {
-	if retry.rto > s.calcRTO() {
-		return retry.rto
+	if retry.fails > 0 {
+		return max(retry.rto, s.calcRTO()) + time.Duration(retry.fails)*rttBand
 	}
 	if s.samples == 0 {
 		return unknownRTT
@@ -121,6 +131,11 @@ func (in *infra) get(addr netip.Addr) *serverInfo {
 }
 
 func (s *serverInfo) cleanExpired(now time.Time) {
+	for zone, until := range s.noECSUntil {
+		if !now.Before(until) {
+			delete(s.noECSUntil, zone)
+		}
+	}
 	for qt, r := range s.retries {
 		if !now.Before(r.until) {
 			delete(s.retries, qt)
@@ -154,6 +169,9 @@ func (in *infra) cleanShard(i int) {
 			if len(s.lame) == 0 {
 				s.lame = nil
 			}
+			if len(s.noECSUntil) == 0 {
+				s.noECSUntil = nil
+			}
 			if len(s.edns) == 0 {
 				s.edns = nil
 			}
@@ -163,21 +181,53 @@ func (in *infra) cleanShard(i int) {
 	})
 }
 
-func (in *infra) timeout(addr netip.Addr, qtype uint16) time.Duration {
+func (in *infra) timeout(addr netip.Addr, zone string, qtype uint16) time.Duration {
 	s := in.get(addr)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.retries) > 0 {
-		return max(s.calcRTO(), s.retry(qtype, in.now()).rto)
+		return max(s.calcRTO(), s.retry(retryKey{zone, qtype}, in.now()).rto)
 	}
 	return s.calcRTO()
 }
 
-func (in *infra) success(addr netip.Addr, qtype uint16, rtt time.Duration) {
+func (in *infra) beginExchange(addr netip.Addr, key retryKey) (time.Duration, bool) {
 	s := in.get(addr)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.samples == 0 {
+	now := in.now()
+	state := s.retry(key, now)
+	if state.fails >= backoffAfterFails {
+		if state.probing || now.Before(state.probeAt) {
+			return 0, false
+		}
+		state.probing = true
+		s.retries[key] = state
+		return s.calcRTO(), true
+	}
+	return max(s.calcRTO(), state.rto), false
+}
+
+func (in *infra) endRecovery(addr netip.Addr, key retryKey, failed bool) {
+	s := in.get(addr)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if state := s.retries[key]; state.probing {
+		if failed {
+			state.advance(in.now())
+		}
+		state.probing = false
+		s.retries[key] = state
+	}
+}
+
+func (in *infra) success(addr netip.Addr, zone string, qtype uint16, rtt time.Duration) {
+	s := in.get(addr)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := in.now()
+	if s.samples == 0 || now.Sub(s.lastSample) >= rttLifetime {
+		s.samples = 0
 		s.srtt = rtt
 		s.rttvar = rtt / 2
 	} else {
@@ -189,33 +239,43 @@ func (in *infra) success(addr netip.Addr, qtype uint16, rtt time.Duration) {
 		s.rttvar += (delta - s.rttvar) / 4
 	}
 	s.samples++
-	delete(s.retries, qtype)
+	s.lastSample = now
+	delete(s.retries, retryKey{zone, qtype})
 }
 
-func (in *infra) failure(addr netip.Addr, qtype uint16, timeout time.Duration, timedOut bool) {
+func (in *infra) failure(addr netip.Addr, zone string, qtype uint16, timeout time.Duration, timedOut bool) {
 	s := in.get(addr)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := in.now()
-	state := s.retry(qtype, now)
-	if state.fails >= backoffAfterFails || timeout < state.rto {
+	key := retryKey{zone, qtype}
+	state := s.retry(key, now)
+	if !state.probing && (state.fails >= backoffAfterFails || timeout < state.rto) {
 		return
 	}
 	if s.retries == nil {
-		s.retries = make(map[uint16]retryState)
+		s.retries = make(map[retryKey]retryState)
 	}
-	if state.fails == 0 && len(s.retries) >= maxRetryTypes {
+	if state.fails == 0 && len(s.retries) >= maxRetryEntries {
 		s.cleanExpired(now)
-		if len(s.retries) >= maxRetryTypes {
+		if len(s.retries) >= maxRetryEntries {
 			return
 		}
 	}
 	if timedOut {
-		state.rto = min(2*timeout, maxTimeout)
+		state.rto = max(state.rto, min(2*timeout, maxTimeout))
 	}
+	state.advance(now)
+	s.retries[key] = state
+}
+
+func (state *retryState) advance(now time.Time) {
 	state.fails++
+	if state.fails >= backoffAfterFails {
+		state.probing = false
+		state.probeAt = now.Add(probeInterval << min(state.fails-backoffAfterFails, 3))
+	}
 	state.until = now.Add(backoffDuration)
-	s.retries[qtype] = state
 }
 
 func (in *infra) markLame(addr netip.Addr, zone string) {
@@ -263,18 +323,29 @@ func (in *infra) setEDNS(addr netip.Addr, zone string, works bool) {
 	s.edns[zone] = ednsState{works: works, until: now.Add(ednsDuration)}
 }
 
-func (in *infra) setNoECS(addr netip.Addr) {
-	s := in.get(addr)
-	s.mu.Lock()
-	s.noECSUntil = in.now().Add(ednsDuration)
-	s.mu.Unlock()
-}
-
-func (in *infra) noECS(addr netip.Addr) bool {
+func (in *infra) setNoECS(addr netip.Addr, zone string) {
 	s := in.get(addr)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.noECSUntil.IsZero() && in.now().Before(s.noECSUntil)
+	now := in.now()
+	if s.noECSUntil == nil {
+		s.noECSUntil = make(map[string]time.Time)
+	}
+	if len(s.noECSUntil) >= maxEDNSZones {
+		s.cleanExpired(now)
+		if _, ok := s.noECSUntil[zone]; !ok && len(s.noECSUntil) >= maxEDNSZones {
+			return
+		}
+	}
+	s.noECSUntil[zone] = now.Add(ednsDuration)
+}
+
+func (in *infra) noECS(addr netip.Addr, zone string) bool {
+	s := in.get(addr)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	until, ok := s.noECSUntil[zone]
+	return ok && in.now().Before(until)
 }
 
 func (in *infra) dotStatus(addr netip.Addr) dotState {
@@ -334,12 +405,15 @@ func (in *infra) pick(addrs []netip.Addr, zone string, qtype uint16, avoid map[n
 	for _, a := range addrs {
 		s := in.get(a)
 		s.mu.Lock()
-		retry := s.retry(qtype, now)
-		if retry.fails >= backoffAfterFails {
+		retry := s.retry(retryKey{zone, qtype}, now)
+		if retry.fails >= backoffAfterFails && (retry.probing || now.Before(retry.probeAt)) {
 			s.mu.Unlock()
 			continue
 		}
-		c := candidate{addr: a, rtt: s.selectionRTT(retry)}
+		if s.samples > 0 && now.Sub(s.lastSample) >= rttLifetime {
+			s.samples = 0
+		}
+		c := candidate{addr: a, rtt: s.selectionRTT(retry), penalized: retry.fails >= backoffAfterFails}
 		if t, ok := s.lame[zone]; ok && now.Before(t) {
 			c.penalized = true
 		}
@@ -360,16 +434,17 @@ func (in *infra) pick(addrs []netip.Addr, zone string, qtype uint16, avoid map[n
 		return cmp.Compare(a.rtt, b.rtt)
 	})
 	canRace := n >= 2 && len(cands) >= 2 && !cands[1].penalized
-	out := addrs[:0]
-	for len(cands) > 0 && len(out) < n {
-		best := cands[0]
+	if len(cands) > 1 && rand.IntN(16) == 0 {
 		band := 1
-		for band < len(cands) && cands[band].penalized == best.penalized && cands[band].rtt-best.rtt <= rttBand {
+		for band < len(cands) && cands[band].penalized == cands[0].penalized && cands[band].rtt-cands[0].rtt <= rttBand {
 			band++
 		}
 		i := rand.IntN(band)
-		out = append(out, cands[i].addr)
-		cands = append(cands[:i], cands[i+1:]...)
+		cands[0], cands[i] = cands[i], cands[0]
+	}
+	out := addrs[:0]
+	for _, c := range cands[:min(n, len(cands))] {
+		out = append(out, c.addr)
 	}
 	return out, canRace
 }

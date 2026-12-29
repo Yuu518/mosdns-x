@@ -21,18 +21,21 @@ func TestArgsToOpts(t *testing.T) {
 	os.WriteFile(hints, []byte(". 3600 NS a.example.\na.example. 3600 A 192.0.2.1\n"), 0o644)
 	os.WriteFile(anchor, []byte(". 3600 DS 1 13 2 0000000000000000000000000000000000000000000000000000000000000000\n"), 0o644)
 	args := &Args{
-		RootHints:        hints,
-		TrustAnchor:      anchor,
-		DisableDNSSEC:    true,
-		DisableQNameMin:  true,
-		NoIPv6:           true,
-		CacheSize:        1024,
-		LocalRoot:        true,
-		LocalRootSource:  "/nonexistent/root.zone",
-		LocalRootFile:    "root.zone",
-		OpportunisticDoT: true,
-		SoMark:           1,
-		BindToDevice:     "eth0",
+		RootHints:              hints,
+		TrustAnchor:            anchor,
+		DisableDNSSEC:          true,
+		DisableQNameMin:        true,
+		NoIPv6:                 true,
+		CacheSize:              1024,
+		CacheMaxBytes:          4194304,
+		MaxConcurrentQueries:   128,
+		MaxConcurrentExchanges: 256,
+		LocalRoot:              true,
+		LocalRootSource:        "/nonexistent/root.zone",
+		LocalRootFile:          "root.zone",
+		OpportunisticDoT:       true,
+		SoMark:                 1,
+		BindToDevice:           "eth0",
 	}
 	opts, err := newOpts(coremain.NewBP("test", PluginType, nil, nil), args)
 	if err != nil {
@@ -42,6 +45,7 @@ func TestArgsToOpts(t *testing.T) {
 		t.Fatalf("files not loaded: %d hints, %d anchors", len(opts.RootHints), len(opts.TrustAnchors))
 	}
 	if !opts.DisableDNSSEC || !opts.DisableQNameMin || !opts.NoIPv6 || opts.NoIPv4 || opts.CacheSize != 1024 ||
+		opts.CacheMaxBytes != 4194304 || opts.MaxConcurrentQueries != 128 || opts.MaxConcurrentExchanges != 256 ||
 		!opts.LocalRoot || opts.LocalRootSource != args.LocalRootSource || opts.LocalRootFile != "root.zone" ||
 		!opts.OpportunisticDoT || opts.Dialer == nil || opts.Logger == nil {
 		t.Fatalf("unexpected opts %+v", opts)
@@ -99,7 +103,18 @@ func TestRecursiveMetrics(t *testing.T) {
 	for _, m := range metrics {
 		have[m.GetName()] = true
 	}
-	for _, name := range []string{"coalesced_query_total", "upstream_timeout_total", "upstream_retry_total", "hedged_query_total", "ipv4_fallback_total", "ipv6_fallback_total"} {
+	for _, name := range []string{
+		"coalesced_query_total", "upstream_timeout_total", "upstream_retry_total", "hedged_query_total", "ipv4_fallback_total", "ipv6_fallback_total",
+		"coalesced_exchange_total",
+		"failure_cache_hit_total",
+		"overload_total",
+		"recovery_probe_total",
+		"qname_min_cache_hit_total",
+		"cache_eviction_total",
+		"cache_bytes",
+		"active_queries",
+		"active_exchanges",
+	} {
 		if !have[name] {
 			t.Errorf("missing metric %s", name)
 		}

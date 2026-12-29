@@ -22,25 +22,28 @@ func init() {
 var _ coremain.ExecutablePlugin = (*recursive)(nil)
 
 type Args struct {
-	RootHints        string `yaml:"root_hints"`
-	TrustAnchor      string `yaml:"trust_anchor"`
-	DisableDNSSEC    bool   `yaml:"disable_dnssec"`
-	DisableQNameMin  bool   `yaml:"disable_qname_min"`
-	NoIPv4           bool   `yaml:"no_ipv4"`
-	NoIPv6           bool   `yaml:"no_ipv6"`
-	CacheSize        int    `yaml:"cache_size"`
-	LocalRoot        bool   `yaml:"local_root"`
-	LocalRootSource  string `yaml:"local_root_source"`
-	LocalRootFile    string `yaml:"local_root_file"`
-	OpportunisticDoT bool   `yaml:"opportunistic_dot"`
-	Prefetch         bool   `yaml:"prefetch"`
-	PrefetchKey      bool   `yaml:"prefetch_key"`
-	AutoTrustAnchor  string `yaml:"auto_trust_anchor_file"`
-	Socks5           string `yaml:"socks5"`
-	S5Username       string `yaml:"s5_username"`
-	S5Password       string `yaml:"s5_password"`
-	SoMark           int    `yaml:"so_mark"`
-	BindToDevice     string `yaml:"bind_to_device"`
+	RootHints              string `yaml:"root_hints"`
+	TrustAnchor            string `yaml:"trust_anchor"`
+	DisableDNSSEC          bool   `yaml:"disable_dnssec"`
+	DisableQNameMin        bool   `yaml:"disable_qname_min"`
+	NoIPv4                 bool   `yaml:"no_ipv4"`
+	NoIPv6                 bool   `yaml:"no_ipv6"`
+	CacheSize              int    `yaml:"cache_size"`
+	CacheMaxBytes          int64  `yaml:"cache_max_bytes"`
+	MaxConcurrentQueries   int    `yaml:"max_concurrent_queries"`
+	MaxConcurrentExchanges int    `yaml:"max_concurrent_exchanges"`
+	LocalRoot              bool   `yaml:"local_root"`
+	LocalRootSource        string `yaml:"local_root_source"`
+	LocalRootFile          string `yaml:"local_root_file"`
+	OpportunisticDoT       bool   `yaml:"opportunistic_dot"`
+	Prefetch               bool   `yaml:"prefetch"`
+	PrefetchKey            bool   `yaml:"prefetch_key"`
+	AutoTrustAnchor        string `yaml:"auto_trust_anchor_file"`
+	Socks5                 string `yaml:"socks5"`
+	S5Username             string `yaml:"s5_username"`
+	S5Password             string `yaml:"s5_password"`
+	SoMark                 int    `yaml:"so_mark"`
+	BindToDevice           string `yaml:"bind_to_device"`
 }
 
 type recursive struct {
@@ -54,19 +57,22 @@ func Init(bp *coremain.BP, args interface{}) (p coremain.Plugin, err error) {
 
 func newOpts(bp *coremain.BP, args *Args) (recursor.Opts, error) {
 	opts := recursor.Opts{
-		DisableDNSSEC:    args.DisableDNSSEC,
-		DisableQNameMin:  args.DisableQNameMin,
-		NoIPv4:           args.NoIPv4,
-		NoIPv6:           args.NoIPv6,
-		CacheSize:        args.CacheSize,
-		LocalRoot:        args.LocalRoot,
-		LocalRootSource:  args.LocalRootSource,
-		LocalRootFile:    args.LocalRootFile,
-		OpportunisticDoT: args.OpportunisticDoT,
-		Prefetch:         args.Prefetch,
-		PrefetchKey:      args.PrefetchKey,
-		AutoTrustFile:    args.AutoTrustAnchor,
-		Logger:           bp.L(),
+		DisableDNSSEC:          args.DisableDNSSEC,
+		DisableQNameMin:        args.DisableQNameMin,
+		NoIPv4:                 args.NoIPv4,
+		NoIPv6:                 args.NoIPv6,
+		CacheSize:              args.CacheSize,
+		CacheMaxBytes:          args.CacheMaxBytes,
+		MaxConcurrentQueries:   args.MaxConcurrentQueries,
+		MaxConcurrentExchanges: args.MaxConcurrentExchanges,
+		LocalRoot:              args.LocalRoot,
+		LocalRootSource:        args.LocalRootSource,
+		LocalRootFile:          args.LocalRootFile,
+		OpportunisticDoT:       args.OpportunisticDoT,
+		Prefetch:               args.Prefetch,
+		PrefetchKey:            args.PrefetchKey,
+		AutoTrustFile:          args.AutoTrustAnchor,
+		Logger:                 bp.L(),
 	}
 	if len(args.RootHints) > 0 {
 		rrs, err := recursor.ReadRRFile(args.RootHints)
@@ -140,6 +146,15 @@ func (p *recursive) collectors() []prometheus.Collector {
 		counter("dnssec_bogus_total", "The total number of answers validated as bogus", func(s recursor.Stats) uint64 { return s.Bogus }),
 		counter("synthesized_negative_total", "The total number of negative answers synthesized from cached dnssec proofs", func(s recursor.Stats) uint64 { return s.Synthesized }),
 		counter("prefetch_total", "The total number of cache entries refreshed in the background", func(s recursor.Stats) uint64 { return s.Prefetches }),
+		counter("coalesced_exchange_total", "The total number of lookups joined to in-flight authoritative exchanges", func(s recursor.Stats) uint64 { return s.CoalescedExchanges }),
+		counter("failure_cache_hit_total", "The total number of queries answered by the short-lived failure cache", func(s recursor.Stats) uint64 { return s.FailureCacheHits }),
+		counter("overload_total", "The total number of client queries rejected at concurrency limits", func(s recursor.Stats) uint64 { return s.Overloaded }),
+		counter("recovery_probe_total", "The total number of authoritative exchanges used to probe recovery", func(s recursor.Stats) uint64 { return s.RecoveryProbes }),
+		counter("qname_min_cache_hit_total", "The total number of intermediate QNAME minimization queries skipped using cached data", func(s recursor.Stats) uint64 { return s.MinimizedHits }),
+		counter("cache_eviction_total", "The total number of recursive cache entries evicted by capacity limits", func(s recursor.Stats) uint64 { return s.CacheEvictions }),
+		gauge("cache_bytes", "Estimated bytes retained by the recursive DNS record caches", func(s recursor.Stats) float64 { return float64(s.CacheBytes) }),
+		gauge("active_queries", "Current number of distinct recursive client queries in progress", func(s recursor.Stats) float64 { return float64(s.ActiveQueries) }),
+		gauge("active_exchanges", "Current number of distinct authoritative exchanges in progress", func(s recursor.Stats) float64 { return float64(s.ActiveExchanges) }),
 		gauge("cache_size", "Current internal cache size in entries", func(s recursor.Stats) float64 { return float64(s.CacheSize) }),
 		gauge("local_root_serial", "Serial of the local root zone in use", func(s recursor.Stats) float64 { return float64(s.LocalRootSerial) }),
 	}

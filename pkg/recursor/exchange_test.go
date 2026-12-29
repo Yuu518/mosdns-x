@@ -5,9 +5,13 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/pmkol/mosdns-x/pkg/dnsutils"
 )
 
 type udpReplyConn struct {
@@ -90,5 +94,65 @@ func BenchmarkExchangeUDP(b *testing.B) {
 		if err != nil || len(got.Answer) != 1 || !got.Answer[0].(*dns.A).A.Equal(net.IPv4(192, 0, 2, 1)) {
 			b.Fatalf("unexpected reply: %v, err=%v", got, err)
 		}
+	}
+}
+
+type pipeDialer struct {
+	dials  atomic.Int32
+	closed chan struct{}
+}
+
+func (d *pipeDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	client, server := net.Pipe()
+	d.dials.Add(1)
+	go func() {
+		defer server.Close()
+		defer func() { d.closed <- struct{}{} }()
+		for {
+			q, _, err := dnsutils.ReadMsgFromTCP(server)
+			if err != nil {
+				return
+			}
+			m := new(dns.Msg).SetReply(q)
+			if q.Question[0].Name == "wrong.example." {
+				m.Question[0].Qtype = dns.TypeTXT
+			}
+			if _, err := dnsutils.WriteMsgToTCP(server, m); err != nil {
+				return
+			}
+		}
+	}()
+	return client, nil
+}
+
+func TestTCPReuse(t *testing.T) {
+	d := &pipeDialer{closed: make(chan struct{}, 8)}
+	e := newNetExchanger(d, nil)
+	defer e.close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	addr := netip.MustParseAddr("192.0.2.1")
+	for i := range 4 {
+		q := query("www.example.", dns.TypeA, false)
+		q.Id = uint16(500 + i)
+		m, err := e.exchange(ctx, addr, q, protoTCP)
+		if err != nil || !matchResponse(q, m) {
+			t.Fatalf("unexpected response: %v %v", m, err)
+		}
+	}
+	if d.dials.Load() != 1 {
+		t.Fatalf("opened %d connections", d.dials.Load())
+	}
+	if _, err := e.exchange(ctx, addr, query("wrong.example.", dns.TypeA, false), protoTCP); err != errMismatch {
+		t.Fatalf("accepted mismatched answer: %v", err)
+	}
+	e.close()
+	select {
+	case <-d.closed:
+	case <-ctx.Done():
+		t.Fatal("connection left open")
+	}
+	if _, err := e.exchange(ctx, addr, query("www.example.", dns.TypeA, false), protoTCP); err != errClosed {
+		t.Fatalf("exchange after close: %v", err)
 	}
 }

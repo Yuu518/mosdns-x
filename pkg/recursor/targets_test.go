@@ -2,6 +2,7 @@ package recursor
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -149,6 +150,81 @@ func TestNoExtraAuthorityOnCancellation(t *testing.T) {
 		stats := r.Stats()
 		if ex.calls.Load() != 1 || stats.HedgedQueries != 0 || stats.UpstreamTimeouts != 0 {
 			t.Fatalf("canceled query retried or timed out upstream: %+v", stats)
+		}
+	})
+}
+
+func TestCoalesceNSAddress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		z := e.zones["example.org."]
+		z.AddText("dual.example.org. 300 A " + addrExampleOrg + "\n")
+		z.Resign()
+		com := e.zones["com."]
+		com.Remove("noglue.com.", dns.TypeNS)
+		com.AddText("noglue.com. 3600 NS dual.example.org.\n")
+		com.Resign()
+		for i := range 8 {
+			e.zones["noglue.com."].AddText(fmt.Sprintf("host%d.noglue.com. 300 A 192.0.2.2\n", i))
+		}
+		r := e.resolver()
+		resolve(t, r, query("www.example.org.", dns.TypeA, false))
+		resolve(t, r, query("www.insecure.com.", dns.TypeA, false))
+		e.net.server(addrExampleOrg).delay = 80 * time.Millisecond
+		e.net.reset()
+		done := make(chan bool, 8)
+		for i := range 8 {
+			go func() {
+				resp, err := r.Resolve(t.Context(), query(fmt.Sprintf("host%d.noglue.com.", i), dns.TypeA, false))
+				done <- err == nil && len(answerOf(resp, dns.TypeA)) == 1
+			}()
+		}
+		for range 8 {
+			if !<-done {
+				t.Fatal("failed to answer")
+			}
+		}
+		if n := e.net.count(func(f fakeQuery) bool { return f.name == "dual.example.org." && f.qtype == dns.TypeA }); n != 1 {
+			t.Fatalf("sent %d address queries", n)
+		}
+	})
+}
+
+func TestSharedDNSSECQueries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		z := e.zones["example.org."]
+		for i := range 6 {
+			z.AddText(fmt.Sprintf("child%d.example.org. 300 A 192.0.2.55\n", i))
+		}
+		z.Resign()
+		r := e.resolver()
+		warm := query("www.example.org.", dns.TypeA, false)
+		warm.CheckingDisabled = true
+		resolve(t, r, warm)
+		r.cache.delSet("example.org.", dns.TypeDS)
+		e.net.server(addrOrg).delay = 50 * time.Millisecond
+		e.net.server(addrExampleOrg).delay = 50 * time.Millisecond
+		e.net.reset()
+		done := make(chan bool, 6)
+		for i := range cap(done) {
+			go func() {
+				resp, err := r.Resolve(t.Context(), query(fmt.Sprintf("child%d.example.org.", i), dns.TypeA, true))
+				done <- err == nil && resp.AuthenticatedData && len(answerOf(resp, dns.TypeA)) == 1
+			}()
+		}
+		for range cap(done) {
+			if !<-done {
+				t.Fatal("invalid signed response")
+			}
+		}
+		for _, qt := range []uint16{dns.TypeDS, dns.TypeDNSKEY} {
+			if n := e.net.count(func(q fakeQuery) bool { return q.qtype == qt && q.name == "example.org." }); n != 1 {
+				t.Fatalf("sent %d %s queries", n, dns.TypeToString[qt])
+			}
+		}
+		if r.Stats().CoalescedExchanges < 10 {
+			t.Fatalf("expected 10 or more joins: %+v", r.Stats())
 		}
 	})
 }

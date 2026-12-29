@@ -157,3 +157,78 @@ func TestBogusPrefetchKeepsSecureAnswer(t *testing.T) {
 		t.Fatalf("lost validated data: %v", resp)
 	}
 }
+
+func TestZeroTTLRefresh(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver(func(o *Opts) { o.Prefetch = true })
+	const name = "mail.insecure.com."
+	q := query(name, dns.TypeA, false)
+	if initial := resolve(t, r, q); initial.Rcode != dns.RcodeNameError {
+		t.Fatal(initial)
+	}
+	e.zones["insecure.com."].AddText(name + " 0 A 192.0.2.9\n")
+	e.clock.Advance(280 * time.Second)
+	resolve(t, r, q)
+	waitFor(t, "refresh", func() bool { return r.Stats().Prefetches == 1 && prefetchIdle(r) })
+	e.net.reset()
+	for range 2 {
+		resp := resolve(t, r, q)
+		if len(answerOf(resp, dns.TypeA)) != 1 || resp.Answer[0].Header().Ttl != 0 {
+			t.Fatalf("stale negative answer: %v", resp)
+		}
+	}
+	if e.net.countTo(addrInsecure) != 2 || r.Stats().Prefetches != 1 {
+		t.Fatal("cached zero TTL response")
+	}
+}
+
+func TestNegativeZeroTTLRefresh(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver(func(o *Opts) { o.Prefetch = true })
+	q := query("www.insecure.com.", dns.TypeA, false)
+	resolve(t, r, q)
+	z := e.zones["insecure.com."]
+	z.Remove("www.insecure.com.", dns.TypeA)
+	e.net.server(addrInsecure).handler = func(q *dns.Msg) *dns.Msg {
+		m := z.Answer(q)
+		for _, rr := range m.Ns {
+			if soa, ok := rr.(*dns.SOA); ok {
+				soa.Minttl = 0
+			}
+		}
+		return m
+	}
+	e.clock.Advance(280 * time.Second)
+	resolve(t, r, q)
+	waitFor(t, "refresh", func() bool { return r.Stats().Prefetches == 1 && prefetchIdle(r) })
+	e.net.reset()
+	for range 2 {
+		resp := resolve(t, r, q)
+		if len(resp.Answer) != 0 {
+			t.Fatalf("stale positive answer: %v", resp)
+		}
+	}
+	if e.net.countTo(addrInsecure) != 2 {
+		t.Fatal("cached zero TTL negative response")
+	}
+}
+
+func TestZeroTTLRefreshDropsDenialProof(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver(func(o *Opts) { o.Prefetch = true })
+	const name = "mail.example.com."
+	q := query(name, dns.TypeA, true)
+	expectSecureNegative(t, resolve(t, r, q), dns.RcodeNameError)
+	z := e.zones["example.com."]
+	z.AddText(name + " 0 A 192.0.2.99\n")
+	z.Resign()
+	e.clock.Advance(280 * time.Second)
+	resolve(t, r, q)
+	waitFor(t, "refresh", func() bool { return r.Stats().Prefetches == 1 && prefetchIdle(r) })
+	if r.synthNegative(name, dns.TypeA) != nil {
+		t.Fatal("stale denial proof still usable")
+	}
+	if resp := resolve(t, r, q); !resp.AuthenticatedData || len(answerOf(resp, dns.TypeA)) != 1 {
+		t.Fatal(resp)
+	}
+}

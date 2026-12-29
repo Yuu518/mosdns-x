@@ -120,6 +120,10 @@ func (r *Resolver) checkSet(ctx context.Context, st *reqState, s *rrset) (secSta
 	if !dnssec.EqualNames(zs.zone, signer) {
 		return secBogus, dns.ExtendedErrorCodeDNSBogus, nil
 	}
+	return r.verifySet(st, s, zs)
+}
+
+func (r *Resolver) verifySet(st *reqState, s *rrset, zs *zoneSec) (secStatus, uint16, error) {
 	sig, err := dnssec.VerifyRRset(s.rrs, s.sigs, zs.keys, r.now(), st.vbudget)
 	if err != nil {
 		return secBogus, edeFor(err), nil
@@ -227,6 +231,10 @@ func (r *Resolver) checkNeg(ctx context.Context, st *reqState, n *negative) (sec
 	if !dnssec.EqualNames(zs.zone, signer) {
 		return secBogus, dns.ExtendedErrorCodeDNSBogus, nil
 	}
+	return r.verifyNegative(st, n, zs)
+}
+
+func (r *Resolver) verifyNegative(st *reqState, n *negative, zs *zoneSec) (secStatus, uint16, error) {
 	if n.soa != nil {
 		if _, err := dnssec.VerifyRRset(n.soa.rrs, n.soa.sigs, zs.keys, r.now(), st.vbudget); err != nil {
 			return secBogus, edeFor(err), nil
@@ -241,7 +249,7 @@ func (r *Resolver) checkNeg(ctx context.Context, st *reqState, n *negative) (sec
 	}
 	switch p {
 	case dnssec.Proven:
-		if len(nsecs) > 0 && n.soa != nil {
+		if len(nsecs) > 0 && n.soa != nil && n.scope == 0 && r.now().Before(n.expire) {
 			r.cache.addNSECs(zs.zone, n.soa, secureNSECSets(n.proof))
 		}
 		return secSecure, 0, nil
@@ -333,7 +341,7 @@ func dnskeysOf(s *rrset) []*dns.DNSKEY {
 }
 
 func (r *Resolver) prefetchKey(ctx context.Context, st *reqState, zone string) {
-	if r.cache.getSet(zone, dns.TypeDNSKEY, trustAnswer) != nil || r.cache.getKeys(zone) != nil {
+	if r.busy() || r.cache.getSet(zone, dns.TypeDNSKEY, trustAnswer) != nil || r.cache.getKeys(zone) != nil {
 		return
 	}
 	st.mu.Lock()
@@ -404,7 +412,7 @@ func (r *Resolver) fetchKeys(ctx context.Context, st *reqState, zone string, ds 
 	if zone == "." && r.auto != nil {
 		r.auto.update(keys, ks.sigs, now)
 	}
-	return &zoneSec{zone: zone, status: secSecure, keys: keys, expire: minTime(expire, ks.expire)}, nil
+	return &zoneSec{zone: zone, status: secSecure, keys: keys, keySet: ks, expire: minTime(expire, ks.expire)}, nil
 }
 
 func (r *Resolver) trustAnchors() []*dns.DS {
@@ -419,7 +427,7 @@ func (r *Resolver) rootSec(ctx context.Context, st *reqState) (*zoneSec, error) 
 }
 
 func inherit(ps *zoneSec, expire time.Time) *zoneSec {
-	return &zoneSec{zone: ps.zone, status: ps.status, keys: ps.keys, ede: ps.ede, expire: minTime(ps.expire, expire)}
+	return &zoneSec{zone: ps.zone, status: ps.status, keys: ps.keys, keySet: ps.keySet, ede: ps.ede, expire: minTime(ps.expire, expire)}
 }
 
 func (r *Resolver) cutAbove(zone string) string {

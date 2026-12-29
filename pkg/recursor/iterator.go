@@ -23,6 +23,15 @@ type lookupResult struct {
 	neg  *negative
 }
 
+func (res *lookupResult) security() secStatus {
+	if res.neg != nil {
+		sec, _ := res.neg.status()
+		return sec
+	}
+	sec, _ := res.sets[0].status()
+	return sec
+}
+
 type respKind uint8
 
 const (
@@ -84,6 +93,7 @@ func (r *Resolver) resolveChain(ctx context.Context, st *reqState, name string, 
 			return nil, errCNAMEChain
 		}
 		seen[next] = true
+		st.alias = true
 		cur = next
 	}
 }
@@ -102,8 +112,14 @@ func (r *Resolver) lookup(ctx context.Context, st *reqState, name string, qtype 
 
 	useECS := withECS && st.ecs != nil
 	if res := r.fromCache(name, qtype, useECS); res != nil {
+		if st.cacheOnly && st.validate {
+			sec := res.security()
+			if sec != secSecure && sec != secInsecure {
+				return nil, errOverloaded
+			}
+		}
 		r.cacheHits.Add(1)
-		if withECS && r.opts.Prefetch {
+		if withECS && r.opts.Prefetch && !st.cacheOnly {
 			r.maybePrefetch(res, name, qtype, st.ecs)
 		}
 		return res, nil
@@ -118,6 +134,15 @@ func (r *Resolver) lookup(ctx context.Context, st *reqState, name string, qtype 
 			return &lookupResult{neg: n}, nil
 		}
 	}
+	if withECS && st.failureKey != "" {
+		if err := r.cache.getFailure(st.failureKey); err != nil {
+			r.failureHits.Add(1)
+			return nil, err
+		}
+	}
+	if st.cacheOnly {
+		return nil, errOverloaded
+	}
 	if st.stack == nil {
 		st.stack = make(map[string]bool)
 		key = setKey(name, qtype)
@@ -128,6 +153,8 @@ func (r *Resolver) lookup(ctx context.Context, st *reqState, name string, qtype 
 	res, err := r.iterate(ctx, st, name, qtype, useECS)
 	if err == nil {
 		r.cache.storeResult(name, qtype, res, nil)
+	} else if withECS && st.failureKey != "" && ctx.Err() == nil && (errors.Is(err, errTimeout) || errors.Is(err, errServFail)) {
+		r.cache.failures.Add(st.failureKey, &failureEntry{err: err, expire: r.now().Add(failureTTL)})
 	}
 	return res, err
 }
@@ -289,6 +316,12 @@ func (r *Resolver) iterate(ctx context.Context, st *reqState, name string, qtype
 		full := qn == name && qt == qtype
 		maxTimeouts := 0
 		if !full {
+			if r.cachedIntermediate(zone, qn) {
+				known = qn
+				minSteps++
+				r.minimized.Add(1)
+				continue
+			}
 			maxTimeouts = minimiseTimeouts
 		}
 		sr, err := r.query(ctx, st, zone, ns, qn, qt, useECS && full, maxTimeouts)
@@ -300,7 +333,7 @@ func (r *Resolver) iterate(ctx context.Context, st *reqState, name string, qtype
 				known = zone
 				continue
 			}
-			if !full && minimize && !errors.Is(err, errBudget) && ctx.Err() == nil {
+			if !full && minimize && !errors.Is(err, errOverloaded) && !errors.Is(err, errBudget) && ctx.Err() == nil {
 				minimize = false
 				continue
 			}
@@ -323,6 +356,7 @@ func (r *Resolver) iterate(ctx context.Context, st *reqState, name string, qtype
 			}
 		case kindAnswer, kindNoData:
 			if !full {
+				r.rememberIntermediate(st, sr, zone, qn)
 				known = qn
 				minSteps++
 				continue
@@ -462,22 +496,25 @@ func targetFetch(depth int) int {
 }
 
 type targetResult struct {
-	host  string
-	addrs []netip.Addr
-	nx    bool
+	overloaded bool
+	host       string
+	addrs      []netip.Addr
+	nx         bool
 }
 
 type targetBatch struct {
-	results chan targetResult
-	pending int
-	cancel  context.CancelFunc
-	nx      map[string]bool
+	overloaded bool
+	results    chan targetResult
+	pending    int
+	cancel     context.CancelFunc
+	nx         map[string]bool
 }
 
 func (b *targetBatch) next(st *reqState) []netip.Addr {
 	for b.pending > 0 {
 		res := <-b.results
 		b.pending--
+		b.overloaded = b.overloaded || res.overloaded
 		if res.nx && !b.nx[res.host] {
 			if b.nx == nil {
 				b.nx = make(map[string]bool)
@@ -533,6 +570,7 @@ func (r *Resolver) resolveNSAddrs(ctx context.Context, st *reqState, zone string
 				defer r.recoverPanic(nil)
 				ch, err := r.resolveChain(ctx, c, host, t, false)
 				if err != nil {
+					res.overloaded = errors.Is(err, errOverloaded)
 					return
 				}
 				for _, s := range ch.sets {
@@ -548,6 +586,7 @@ func (r *Resolver) resolveNSAddrs(ctx context.Context, st *reqState, zone string
 }
 
 type step struct {
+	direct      bool
 	zone        string
 	qn          string
 	qt          uint16
@@ -619,6 +658,7 @@ func (r *Resolver) query(ctx context.Context, st *reqState, zone string, ns *rrs
 		}
 	}
 	sp := &step{
+		direct:      st.depth == 0 && !st.alias && maxTimeouts == 0 && qt != dns.TypeDNSKEY && qt != dns.TypeDS,
 		zone:        zone,
 		qn:          qn,
 		qt:          qt,
@@ -705,7 +745,7 @@ func (r *Resolver) tryServers(ctx context.Context, st *reqState, sp *step, ns *r
 		hedge := false
 		if len(addrs) > 0 {
 			picked, ok := r.infra.pick(addrs, sp.zone, sp.qt, st.avoid, limit-sp.attempts)
-			hedge = ok && sp.attempts == 0 && !parent && st.depth == 0 && !st.noWait && sp.maxTimeouts == 0 && st.budget.Load() > 1
+			hedge = ok && sp.attempts == 0 && !parent && st.depth == 0 && !st.noWait && sp.maxTimeouts == 0 && st.budget.Load() > 1 && !r.busy()
 			if len(picked) == 0 {
 				for _, a := range addrs {
 					sp.tried[a] = true
@@ -729,7 +769,11 @@ func (r *Resolver) tryServers(ctx context.Context, st *reqState, sp *step, ns *r
 					return nil, nil
 				}
 			}
-			sp.extra = append(sp.extra, batch.next(st)...)
+			next := batch.next(st)
+			if len(next) == 0 && batch.overloaded {
+				return nil, errOverloaded
+			}
+			sp.extra = append(sp.extra, next...)
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -779,7 +823,7 @@ func (r *Resolver) tryPair(ctx context.Context, st *reqShared, sp *step, first, 
 		}
 	}
 	sp.start(r, first)
-	delay := min(r.infra.timeout(first, sp.qt)/2, 300*time.Millisecond)
+	delay := min(r.infra.timeout(first, sp.zone, sp.qt)/2, 300*time.Millisecond)
 	pair.done.Add(1)
 	timer := time.AfterFunc(delay, func() {
 		defer pair.done.Done()
@@ -791,7 +835,7 @@ func (r *Resolver) tryPair(ctx context.Context, st *reqShared, sp *step, first, 
 			return
 		}
 		pair.mu.Lock()
-		if ctx.Err() != nil || st.exhausted() {
+		if ctx.Err() != nil || st.exhausted() || r.busy() {
 			pair.mu.Unlock()
 			return
 		}
@@ -799,7 +843,9 @@ func (r *Resolver) tryPair(ctx context.Context, st *reqShared, sp *step, first, 
 		r.hedges.Add(1)
 		pair.mu.Unlock()
 		sr, err := r.send(ctx, st, sp, second)
-		finish(second, sr, err)
+		if err != errOverloaded {
+			finish(second, sr, err)
+		}
 	})
 	sr, err := r.send(ctx, st, sp, first)
 	if timer.Stop() {
@@ -813,7 +859,7 @@ func (r *Resolver) tryPair(ctx context.Context, st *reqShared, sp *step, first, 
 func (r *Resolver) acceptServer(ctx context.Context, sp *step, a netip.Addr, sr *serverResponse, err error) (*serverResponse, error) {
 	if err != nil {
 		sp.lastErr = err
-		if errors.Is(err, errBudget) || ctx.Err() != nil {
+		if errors.Is(err, errOverloaded) || errors.Is(err, errBudget) || ctx.Err() != nil {
 			return nil, err
 		}
 		if errors.Is(err, errTimeout) {
@@ -832,6 +878,10 @@ func (r *Resolver) acceptServer(ctx context.Context, sp *step, a netip.Addr, sr 
 		sp.lastErr = fmt.Errorf("recursor: lame response from %s for %s %s in zone %s (%s)", a, sp.qn, dns.TypeToString[sp.qt], sp.zone, describeResponse(sr.msg))
 		return nil, nil
 	case kindFail:
+		if sr.msg.Rcode == dns.RcodeServerFailure {
+			sp.lastErr = fmt.Errorf("%w from %s", errServFail, a)
+			return nil, nil
+		}
 		sp.lastErr = fmt.Errorf("recursor: %s from %s", dns.RcodeToString[sr.msg.Rcode], a)
 		return nil, nil
 	}
@@ -886,7 +936,7 @@ func ednsRejected(m *dns.Msg) bool {
 func (r *Resolver) send(ctx context.Context, st *reqShared, sp *step, addr netip.Addr) (response *serverResponse, err error) {
 	defer r.recoverPanic(&err)
 	useEDNS := !r.infra.noEDNS(addr, sp.zone)
-	useECS := useEDNS && sp.ecs != nil && !r.infra.noECS(addr)
+	useECS := useEDNS && sp.ecs != nil && !r.infra.noECS(addr, sp.zone)
 	fellBack := false
 	for retry := 0; ; retry++ {
 		if err := ctx.Err(); err != nil {
@@ -895,14 +945,13 @@ func (r *Resolver) send(ctx context.Context, st *reqShared, sp *step, addr netip
 		if !st.spend() {
 			return nil, errBudget
 		}
-		q := r.buildQuery(sp.qn, sp.qt, useEDNS, useECS, sp.ecs)
-		resp, err := r.exchangeOnce(ctx, addr, q)
+		resp, err := r.exchangeShared(ctx, st, addr, sp, useEDNS, useECS)
 		if err != nil {
 			return nil, err
 		}
 		if useEDNS && retry < 2 && ednsRejected(resp) {
 			if useECS {
-				r.infra.setNoECS(addr)
+				r.infra.setNoECS(addr, sp.zone)
 				useECS = false
 				continue
 			}
@@ -938,7 +987,11 @@ func clampDuration(d, lo, hi time.Duration) time.Duration {
 	return d
 }
 
-func (r *Resolver) timedExchange(ctx context.Context, addr netip.Addr, q *dns.Msg, p proto, timeout time.Duration) (*dns.Msg, error) {
+func usableResponse(resp *dns.Msg) bool {
+	return !resp.Truncated && (resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError || resp.Rcode == dns.RcodeYXDomain)
+}
+
+func (r *Resolver) timedExchange(ctx context.Context, addr netip.Addr, zone string, q *dns.Msg, p proto, timeout time.Duration) (*dns.Msg, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	start := time.Now()
@@ -950,7 +1003,7 @@ func (r *Resolver) timedExchange(ctx context.Context, addr netip.Addr, q *dns.Ms
 		var ne net.Error
 		timedOut := errors.As(err, &ne) && ne.Timeout() || errors.Is(err, context.DeadlineExceeded)
 		if p == protoUDP {
-			r.infra.failure(addr, q.Question[0].Qtype, timeout, timedOut)
+			r.infra.failure(addr, zone, q.Question[0].Qtype, timeout, timedOut)
 		}
 		if timedOut {
 			r.timeouts.Add(1)
@@ -958,18 +1011,31 @@ func (r *Resolver) timedExchange(ctx context.Context, addr netip.Addr, q *dns.Ms
 		}
 		return nil, err
 	}
-	r.infra.success(addr, q.Question[0].Qtype, time.Since(start))
+	if usableResponse(resp) {
+		r.infra.success(addr, zone, q.Question[0].Qtype, time.Since(start))
+	}
 	return resp, nil
 }
 
-func (r *Resolver) exchangeOnce(ctx context.Context, addr netip.Addr, q *dns.Msg) (*dns.Msg, error) {
+func (r *Resolver) exchangeOnce(ctx context.Context, addr netip.Addr, zone string, q *dns.Msg) (resp *dns.Msg, err error) {
+	key := retryKey{zone, q.Question[0].Qtype}
+	timeout, probe := r.infra.beginExchange(addr, key)
+	if timeout == 0 {
+		return nil, errNoServers
+	}
+	if probe {
+		defer func() {
+			failed := ctx.Err() == nil && (err != nil || resp != nil && !usableResponse(resp) && !ednsRejected(resp))
+			r.infra.endRecovery(addr, key, failed)
+		}()
+		r.recoveries.Add(1)
+	}
 	r.upstream.Add(1)
-	timeout := r.infra.timeout(addr, q.Question[0].Qtype)
 	if r.opts.OpportunisticDoT {
 		switch r.infra.dotStatus(addr) {
 		case dotOK:
 			r.dotQs.Add(1)
-			resp, err := r.timedExchange(ctx, addr, q, protoDoT, clampDuration(3*timeout, 1500*time.Millisecond, probeTimeout))
+			resp, err = r.timedExchange(ctx, addr, zone, q, protoDoT, clampDuration(3*timeout, 1500*time.Millisecond, probeTimeout))
 			if err == nil {
 				return resp, nil
 			}
@@ -981,18 +1047,18 @@ func (r *Resolver) exchangeOnce(ctx context.Context, addr netip.Addr, q *dns.Msg
 			r.startProbe(addr)
 		}
 	}
-	resp, err := r.timedExchange(ctx, addr, q, protoUDP, timeout)
+	resp, err = r.timedExchange(ctx, addr, zone, q, protoUDP, timeout)
 	if err != nil {
 		return nil, err
 	}
 	if resp.Truncated {
-		return r.timedExchange(ctx, addr, q, protoTCP, clampDuration(2*timeout, 1500*time.Millisecond, probeTimeout))
+		return r.timedExchange(ctx, addr, zone, q, protoTCP, clampDuration(2*timeout, 1500*time.Millisecond, probeTimeout))
 	}
 	return resp, nil
 }
 
 func (r *Resolver) startProbe(addr netip.Addr) {
-	if !r.infra.beginProbe(addr) {
+	if r.busy() || !r.infra.beginProbe(addr) {
 		return
 	}
 	select {
@@ -1248,14 +1314,14 @@ func (r *Resolver) storeReferral(sr *serverResponse, zone string) *rrset {
 	return ns
 }
 
-func (r *Resolver) ecsOK(sr *serverResponse) bool {
-	return sr.sentECS || !sr.from.IsValid() || r.infra.noECS(sr.from)
+func (r *Resolver) ecsOK(sr *serverResponse, zone string) bool {
+	return sr.sentECS || !sr.from.IsValid() || r.infra.noECS(sr.from, zone)
 }
 
 func (r *Resolver) answerSets(sr *serverResponse, zone, qn string, qt uint16) []*rrset {
 	m := sr.msg
 	sets := group(m.Answer)
-	ecsOK := r.ecsOK(sr)
+	ecsOK := r.ecsOK(sr, zone)
 	finish := func(s *rrset) {
 		r.finishSet(s, zone, sr.from, trustAnswer, maxCacheTTL)
 		s.ecsOK = ecsOK
@@ -1333,7 +1399,7 @@ func (r *Resolver) negativeAnswer(sr *serverResponse, zone, qn string, qt uint16
 		server: sr.from,
 		scope:  sr.scope,
 	}
-	n.ecsOK = r.ecsOK(sr)
+	n.ecsOK = r.ecsOK(sr, zone)
 	var ttl uint32
 	for _, s := range sets {
 		if s.rtype == dns.TypeSOA && dns.IsSubDomain(s.name, qn) {
@@ -1377,7 +1443,7 @@ func (r *Resolver) rootNS(ctx context.Context) *rrset {
 	if r.local != nil && r.local.active() {
 		return hints
 	}
-	r.resolveShared(ctx, "prime", func(shared context.Context) (*answer, error) {
+	r.pending.join(ctx, r, "prime", true, func(shared context.Context) (*answer, error) {
 		r.prime(shared, hints)
 		return nil, nil
 	})
