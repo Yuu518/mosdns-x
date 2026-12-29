@@ -1012,7 +1012,13 @@ func (r *Resolver) timedExchange(ctx context.Context, addr netip.Addr, zone stri
 		return nil, err
 	}
 	if usableResponse(resp) {
-		r.infra.success(addr, zone, q.Question[0].Qtype, time.Since(start))
+		if p == protoDoT || p == protoDoQ {
+			r.infra.encryptedSuccess(addr, p, retryKey{zone, q.Question[0].Qtype}, time.Since(start))
+			r.encryptedCounters(p).success.Add(1)
+		} else {
+			r.infra.success(addr, zone, q.Question[0].Qtype, time.Since(start))
+			r.plainResponses.Add(1)
+		}
 	}
 	return resp, nil
 }
@@ -1031,20 +1037,30 @@ func (r *Resolver) exchangeOnce(ctx context.Context, addr netip.Addr, zone strin
 		r.recoveries.Add(1)
 	}
 	r.upstream.Add(1)
-	if r.opts.OpportunisticDoT {
-		switch r.infra.dotStatus(addr) {
-		case dotOK:
-			r.dotQs.Add(1)
-			resp, err = r.timedExchange(ctx, addr, zone, q, protoDoT, clampDuration(3*timeout, 1500*time.Millisecond, probeTimeout))
-			if err == nil {
+	if len(r.infra.protocols) > 0 {
+		plan := r.infra.plan(addr)
+		for _, p := range plan.probe {
+			if p != protoUDP {
+				r.startProbe(addr, zone, p)
+			}
+		}
+		for _, choice := range plan.ready {
+			p := choice.proto
+			if p == protoUDP {
+				break
+			}
+			r.encryptedCounters(p).queries.Add(1)
+			resp, err = r.timedExchange(ctx, addr, zone, q, p, choice.timeout)
+			if err == nil && !resp.Truncated {
 				return resp, nil
 			}
 			if ctx.Err() != nil {
-				return nil, err
+				return nil, ctx.Err()
 			}
-			r.infra.setDoT(addr, false)
-		case dotUnknown:
-			r.startProbe(addr)
+			r.infra.setEncrypted(r.infra.get(addr), p, false, 0)
+		}
+		if plan.ready[0].proto != protoUDP {
+			r.plaintextFallbacks.Add(1)
 		}
 	}
 	resp, err = r.timedExchange(ctx, addr, zone, q, protoUDP, timeout)
@@ -1055,32 +1071,6 @@ func (r *Resolver) exchangeOnce(ctx context.Context, addr netip.Addr, zone strin
 		return r.timedExchange(ctx, addr, zone, q, protoTCP, clampDuration(2*timeout, 1500*time.Millisecond, probeTimeout))
 	}
 	return resp, nil
-}
-
-func (r *Resolver) startProbe(addr netip.Addr) {
-	if r.busy() || !r.infra.beginProbe(addr) {
-		return
-	}
-	select {
-	case r.probeSem <- struct{}{}:
-	default:
-		r.infra.endProbe(addr)
-		return
-	}
-	r.wg.Add(1)
-	go func() {
-		defer r.wg.Done()
-		defer func() { <-r.probeSem }()
-		defer r.recoverPanic(nil)
-		ctx, cancel := context.WithTimeout(r.ctx, probeTimeout)
-		defer cancel()
-		err := r.ex.probeDoT(ctx, addr)
-		if r.ctx.Err() != nil {
-			r.infra.endProbe(addr)
-			return
-		}
-		r.infra.setDoT(addr, err == nil)
-	}()
 }
 
 func sanitizeSection(rrs []dns.RR, zone string, extra bool) []dns.RR {

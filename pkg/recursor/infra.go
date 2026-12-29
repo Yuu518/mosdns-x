@@ -7,37 +7,31 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pmkol/mosdns-x/pkg/lru"
 )
 
 const (
-	unknownRTT        = 376 * time.Millisecond
-	unknownTimeout    = 600 * time.Millisecond
-	minTimeout        = 300 * time.Millisecond
-	maxTimeout        = 2 * time.Second
-	rttBand           = 400 * time.Millisecond
-	lameDuration      = 15 * time.Minute
-	ednsDuration      = 15 * time.Minute
-	maxEDNSZones      = 64
-	maxLameZones      = 64
-	maxRetryEntries   = 64
-	rttLifetime       = 15 * time.Minute
-	probeInterval     = 5 * time.Second
-	backoffAfterFails = 4
-	backoffDuration   = time.Minute
-	dotOKDuration     = 3 * 24 * time.Hour
-	dotFailDuration   = 24 * time.Hour
-	infraSize         = 8192
-)
-
-type dotState uint8
-
-const (
-	dotUnknown dotState = iota
-	dotOK
-	dotFailed
+	unknownRTT            = 376 * time.Millisecond
+	unknownTimeout        = 600 * time.Millisecond
+	minTimeout            = 300 * time.Millisecond
+	maxTimeout            = 2 * time.Second
+	rttBand               = 400 * time.Millisecond
+	lameDuration          = 15 * time.Minute
+	ednsDuration          = 15 * time.Minute
+	maxEDNSZones          = 64
+	maxLameZones          = 64
+	maxRetryEntries       = 64
+	rttLifetime           = 15 * time.Minute
+	probeInterval         = 5 * time.Second
+	backoffAfterFails     = 4
+	backoffDuration       = time.Minute
+	encryptedOKDuration   = 3 * 24 * time.Hour
+	encryptedFailDuration = 24 * time.Hour
+	encryptedPreference   = 25 * time.Millisecond
+	infraSize             = 8192
 )
 
 type ednsState struct {
@@ -58,22 +52,24 @@ type retryState struct {
 	until   time.Time
 }
 
-type serverInfo struct {
-	mu         sync.Mutex
+type rttStats struct {
 	samples    int
 	lastSample time.Time
 	srtt       time.Duration
 	rttvar     time.Duration
+}
+
+type serverInfo struct {
+	mu sync.Mutex
+	rttStats
+	encrypted  *[2]encryptedTransport
 	retries    map[retryKey]retryState
 	edns       map[string]ednsState
 	noECSUntil map[string]time.Time
 	lame       map[string]time.Time
-	dot        dotState
-	dotUntil   time.Time
-	dotProbing bool
 }
 
-func (s *serverInfo) calcRTO() time.Duration {
+func (s *rttStats) calcRTO() time.Duration {
 	if s.samples == 0 {
 		return unknownTimeout
 	}
@@ -105,9 +101,11 @@ type infraShard struct {
 }
 
 type infra struct {
-	now    func() time.Time
-	seed   maphash.Seed
-	shards [cacheShards]infraShard
+	protocols      []proto
+	encryptedDirty atomic.Bool
+	now            func() time.Time
+	seed           maphash.Seed
+	shards         [cacheShards]infraShard
 }
 
 func newInfra(now func() time.Time) *infra {
@@ -225,7 +223,11 @@ func (in *infra) success(addr netip.Addr, zone string, qtype uint16, rtt time.Du
 	s := in.get(addr)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := in.now()
+	s.observe(rtt, in.now())
+	delete(s.retries, retryKey{zone, qtype})
+}
+
+func (s *rttStats) observe(rtt time.Duration, now time.Time) {
 	if s.samples == 0 || now.Sub(s.lastSample) >= rttLifetime {
 		s.samples = 0
 		s.srtt = rtt
@@ -240,7 +242,6 @@ func (in *infra) success(addr netip.Addr, zone string, qtype uint16, rtt time.Du
 	}
 	s.samples++
 	s.lastSample = now
-	delete(s.retries, retryKey{zone, qtype})
 }
 
 func (in *infra) failure(addr netip.Addr, zone string, qtype uint16, timeout time.Duration, timedOut bool) {
@@ -348,55 +349,11 @@ func (in *infra) noECS(addr netip.Addr, zone string) bool {
 	return ok && in.now().Before(until)
 }
 
-func (in *infra) dotStatus(addr netip.Addr) dotState {
-	s := in.get(addr)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.dot != dotUnknown && !in.now().Before(s.dotUntil) {
-		s.dot = dotUnknown
-	}
-	return s.dot
-}
-
-func (in *infra) beginProbe(addr netip.Addr) bool {
-	s := in.get(addr)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.dot != dotUnknown && !in.now().Before(s.dotUntil) {
-		s.dot = dotUnknown
-	}
-	if s.dot != dotUnknown || s.dotProbing {
-		return false
-	}
-	s.dotProbing = true
-	return true
-}
-
-func (in *infra) endProbe(addr netip.Addr) {
-	s := in.get(addr)
-	s.mu.Lock()
-	s.dotProbing = false
-	s.mu.Unlock()
-}
-
-func (in *infra) setDoT(addr netip.Addr, ok bool) {
-	s := in.get(addr)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.dotProbing = false
-	if ok {
-		s.dot = dotOK
-		s.dotUntil = in.now().Add(dotOKDuration)
-	} else {
-		s.dot = dotFailed
-		s.dotUntil = in.now().Add(dotFailDuration)
-	}
-}
-
 type candidate struct {
 	addr      netip.Addr
 	rtt       time.Duration
 	penalized bool
+	encrypted bool
 }
 
 func (in *infra) pick(addrs []netip.Addr, zone string, qtype uint16, avoid map[netip.Addr]bool, n int) ([]netip.Addr, bool) {
@@ -414,12 +371,23 @@ func (in *infra) pick(addrs []netip.Addr, zone string, qtype uint16, avoid map[n
 			s.samples = 0
 		}
 		c := candidate{addr: a, rtt: s.selectionRTT(retry), penalized: retry.fails >= backoffAfterFails}
+		if s.encrypted != nil && retry.fails == 0 {
+			if choice := s.plan(in.protocols, now).ready[0]; choice.proto != protoUDP {
+				c.encrypted = true
+				if choice.measured {
+					c.rtt = choice.rtt
+				}
+			}
+		}
 		if t, ok := s.lame[zone]; ok && now.Before(t) {
 			c.penalized = true
 		}
 		s.mu.Unlock()
 		if avoid[a] {
 			c.penalized = true
+		}
+		if c.encrypted && !c.penalized {
+			c.rtt -= encryptedPreference
 		}
 		cands = append(cands, c)
 	}
@@ -431,12 +399,18 @@ func (in *infra) pick(addrs []netip.Addr, zone string, qtype uint16, avoid map[n
 			}
 			return -1
 		}
+		if !a.penalized && a.rtt == b.rtt && a.encrypted != b.encrypted {
+			if a.encrypted {
+				return -1
+			}
+			return 1
+		}
 		return cmp.Compare(a.rtt, b.rtt)
 	})
 	canRace := n >= 2 && len(cands) >= 2 && !cands[1].penalized
 	if len(cands) > 1 && rand.IntN(16) == 0 {
 		band := 1
-		for band < len(cands) && cands[band].penalized == cands[0].penalized && cands[band].rtt-cands[0].rtt <= rttBand {
+		for band < len(cands) && cands[band].penalized == cands[0].penalized && cands[band].encrypted == cands[0].encrypted && cands[band].rtt-cands[0].rtt <= rttBand {
 			band++
 		}
 		i := rand.IntN(band)

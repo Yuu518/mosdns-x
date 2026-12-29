@@ -34,6 +34,8 @@ func TestArgsToOpts(t *testing.T) {
 		LocalRootSource:        "/nonexistent/root.zone",
 		LocalRootFile:          "root.zone",
 		OpportunisticDoT:       true,
+		OpportunisticDoQ:       true,
+		EncryptedCacheFile:     "encrypted.json",
 		SoMark:                 1,
 		BindToDevice:           "eth0",
 	}
@@ -47,7 +49,8 @@ func TestArgsToOpts(t *testing.T) {
 	if !opts.DisableDNSSEC || !opts.DisableQNameMin || !opts.NoIPv6 || opts.NoIPv4 || opts.CacheSize != 1024 ||
 		opts.CacheMaxBytes != 4194304 || opts.MaxConcurrentQueries != 128 || opts.MaxConcurrentExchanges != 256 ||
 		!opts.LocalRoot || opts.LocalRootSource != args.LocalRootSource || opts.LocalRootFile != "root.zone" ||
-		!opts.OpportunisticDoT || opts.Dialer == nil || opts.Logger == nil {
+		!opts.OpportunisticDoT || !opts.OpportunisticDoQ || opts.EncryptedCacheFile != args.EncryptedCacheFile ||
+		opts.Dialer == nil || opts.Logger == nil {
 		t.Fatalf("unexpected opts %+v", opts)
 	}
 
@@ -105,6 +108,9 @@ func TestRecursiveMetrics(t *testing.T) {
 	}
 	for _, name := range []string{
 		"coalesced_query_total", "upstream_timeout_total", "upstream_retry_total", "hedged_query_total", "ipv4_fallback_total", "ipv6_fallback_total",
+		"upstream_dot_query_total", "upstream_doq_query_total", "upstream_dot_success_total", "upstream_doq_success_total",
+		"upstream_dot_probe_total", "upstream_doq_probe_total", "upstream_dot_probe_success_total", "upstream_doq_probe_success_total",
+		"upstream_plaintext_fallback_total", "upstream_response_total", "upstream_encrypted_ratio",
 		"coalesced_exchange_total",
 		"failure_cache_hit_total",
 		"overload_total",

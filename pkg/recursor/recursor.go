@@ -35,7 +35,7 @@ const (
 	maxMinimizeSteps    = 10
 	validationBudget    = 16
 	ednsSize            = 1232
-	maxDoTProbes        = 16
+	maxEncryptedProbes  = 16
 	maxHedges           = 32
 	maxTargets          = 64
 	maxDPTargets        = 16
@@ -97,6 +97,8 @@ type Opts struct {
 	LocalRootSource        string
 	LocalRootFile          string
 	OpportunisticDoT       bool
+	OpportunisticDoQ       bool
+	EncryptedCacheFile     string
 	Prefetch               bool
 	PrefetchKey            bool
 	AutoTrustFile          string
@@ -127,6 +129,16 @@ type Stats struct {
 	IPv4Fallbacks      uint64
 	IPv6Fallbacks      uint64
 	DoTQueries         uint64
+	DoQQueries         uint64
+	DoTSuccesses       uint64
+	DoQSuccesses       uint64
+	DoTProbes          uint64
+	DoQProbes          uint64
+	DoTProbeSuccesses  uint64
+	DoQProbeSuccesses  uint64
+	PlaintextFallbacks uint64
+	UpstreamResponses  uint64
+	EncryptedRatio     float64
 	CacheHits          uint64
 	Secure             uint64
 	Insecure           uint64
@@ -162,25 +174,28 @@ type Resolver struct {
 	prefetchSem chan struct{}
 	prefetching sync.Map
 
-	queries     atomic.Uint64
-	errs        atomic.Uint64
-	upstream    atomic.Uint64
-	overloaded  atomic.Uint64
-	failureHits atomic.Uint64
-	minimized   atomic.Uint64
-	recoveries  atomic.Uint64
-	timeouts    atomic.Uint64
-	retries     atomic.Uint64
-	hedges      atomic.Uint64
-	fallback4   atomic.Uint64
-	fallback6   atomic.Uint64
-	dotQs       atomic.Uint64
-	cacheHits   atomic.Uint64
-	secure      atomic.Uint64
-	insecure    atomic.Uint64
-	bogus       atomic.Uint64
-	synth       atomic.Uint64
-	prefetchs   atomic.Uint64
+	queries            atomic.Uint64
+	errs               atomic.Uint64
+	upstream           atomic.Uint64
+	overloaded         atomic.Uint64
+	failureHits        atomic.Uint64
+	minimized          atomic.Uint64
+	recoveries         atomic.Uint64
+	timeouts           atomic.Uint64
+	retries            atomic.Uint64
+	hedges             atomic.Uint64
+	fallback4          atomic.Uint64
+	fallback6          atomic.Uint64
+	dot                encryptedCounters
+	doq                encryptedCounters
+	plaintextFallbacks atomic.Uint64
+	plainResponses     atomic.Uint64
+	cacheHits          atomic.Uint64
+	secure             atomic.Uint64
+	insecure           atomic.Uint64
+	bogus              atomic.Uint64
+	synth              atomic.Uint64
+	prefetchs          atomic.Uint64
 }
 
 func New(opts Opts) (*Resolver, error) {
@@ -201,6 +216,9 @@ func New(opts Opts) (*Resolver, error) {
 	}
 	if opts.NoIPv4 && opts.NoIPv6 {
 		return nil, errors.New("recursor: both ipv4 and ipv6 are disabled")
+	}
+	if err := checkEncryptedCachePath(opts); err != nil {
+		return nil, err
 	}
 	hintRRs := opts.RootHints
 	if len(hintRRs) == 0 {
@@ -245,11 +263,25 @@ func New(opts Opts) (*Resolver, error) {
 		exchanges:   pendingGroup[exchangeKey, dns.Msg]{limit: int64(opts.MaxConcurrentExchanges)},
 		ctx:         ctx,
 		cancel:      cancel,
-		probeSem:    make(chan struct{}, maxDoTProbes),
+		probeSem:    make(chan struct{}, maxEncryptedProbes),
 		hedgeSem:    make(chan struct{}, maxHedges),
 		prefetchSem: make(chan struct{}, maxPrefetches),
 	}
 	r.cache.mem.limit = opts.CacheMaxBytes
+	if opts.OpportunisticDoQ {
+		r.infra.protocols = append(r.infra.protocols, protoDoQ)
+	}
+	if opts.OpportunisticDoT {
+		r.infra.protocols = append(r.infra.protocols, protoDoT)
+	}
+	if len(r.infra.protocols) == 0 {
+		r.opts.EncryptedCacheFile = ""
+	} else if opts.EncryptedCacheFile != "" {
+		if err := r.infra.loadEncryptedCache(opts.EncryptedCacheFile); err != nil {
+			r.logger.Warn("disabling encrypted authority cache file", zap.String("path", opts.EncryptedCacheFile), zap.Error(err))
+			r.opts.EncryptedCacheFile = ""
+		}
+	}
 	if opts.AutoTrustFile != "" && !opts.DisableDNSSEC {
 		a, err := newAutoTrust(opts.AutoTrustFile, anchors, opts.Logger)
 		if err != nil {
@@ -272,6 +304,7 @@ func (r *Resolver) Close() error {
 	r.cancel()
 	r.pendingMu.Unlock()
 	r.wg.Wait()
+	r.saveEncryptedCache()
 	return r.ex.close()
 }
 
@@ -293,7 +326,15 @@ func (r *Resolver) Stats() Stats {
 		HedgedQueries:      r.hedges.Load(),
 		IPv4Fallbacks:      r.fallback4.Load(),
 		IPv6Fallbacks:      r.fallback6.Load(),
-		DoTQueries:         r.dotQs.Load(),
+		DoTQueries:         r.dot.queries.Load(),
+		DoQQueries:         r.doq.queries.Load(),
+		DoTSuccesses:       r.dot.success.Load(),
+		DoQSuccesses:       r.doq.success.Load(),
+		DoTProbes:          r.dot.probes.Load(),
+		DoQProbes:          r.doq.probes.Load(),
+		DoTProbeSuccesses:  r.dot.probeSuccess.Load(),
+		DoQProbeSuccesses:  r.doq.probeSuccess.Load(),
+		PlaintextFallbacks: r.plaintextFallbacks.Load(),
 		CacheHits:          r.cacheHits.Load(),
 		Secure:             r.secure.Load(),
 		Insecure:           r.insecure.Load(),
@@ -303,6 +344,11 @@ func (r *Resolver) Stats() Stats {
 		CacheSize:          r.cache.len(),
 		CacheBytes:         r.cache.mem.bytes.Load(),
 		CacheEvictions:     r.cache.mem.evictions.Load(),
+	}
+	encrypted := s.DoTSuccesses + s.DoQSuccesses
+	s.UpstreamResponses = r.plainResponses.Load() + encrypted
+	if s.UpstreamResponses != 0 {
+		s.EncryptedRatio = float64(encrypted) / float64(s.UpstreamResponses)
 	}
 	if r.local != nil {
 		s.LocalRootSerial = r.local.serial()

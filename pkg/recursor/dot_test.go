@@ -29,14 +29,14 @@ func TestDoTStateMachine(t *testing.T) {
 
 	resolve(t, r, query("www.example.com.", dns.TypeA, true))
 	for _, q := range e.net.queries() {
-		if q.addr == ex {
+		if q.addr == ex && q.qtype == dns.TypeA {
 			if q.proto != protoUDP {
 				t.Fatal("first query to an unprobed server was not plain dns")
 			}
 			break
 		}
 	}
-	waitFor(t, "probe", func() bool { return r.infra.dotStatus(ex) == dotOK })
+	waitFor(t, "probe", func() bool { return r.infra.status(ex, protoDoT) == encryptedOK })
 
 	e.net.reset()
 	resolve(t, r, query("other.example.com.", dns.TypeA, true))
@@ -51,15 +51,18 @@ func TestDoTStateMachine(t *testing.T) {
 	}
 
 	resolve(t, r, query("www.insecure.com.", dns.TypeA, true))
-	waitFor(t, "failed probe", func() bool { return r.infra.dotStatus(ins) == dotFailed })
-	probes := e.net.probes.Load()
+	waitFor(t, "failed probe", func() bool { return r.infra.status(ins, protoDoT) == encryptedFailed })
+	probeCount := func() int {
+		return e.net.count(func(q fakeQuery) bool { return q.addr == ins && q.proto == protoDoT && q.qtype == dns.TypeSOA })
+	}
+	probes := probeCount()
 	resolve(t, r, query("www.insecure.com.", dns.TypeAAAA, true))
-	if e.net.probes.Load() != probes {
+	if probeCount() != probes {
 		t.Fatal("probe repeated during the suppression period")
 	}
 
 	e.clock.Advance(25 * time.Hour)
-	if r.infra.dotStatus(ins) != dotUnknown {
+	if r.infra.status(ins, protoDoT) != encryptedUnknown {
 		t.Fatal("failure suppression did not expire")
 	}
 }
@@ -71,14 +74,14 @@ func TestDoTFallbackOnFailure(t *testing.T) {
 	r := e.resolver(dotOn)
 	ex := netip.MustParseAddr(addrExampleCom)
 	resolve(t, r, query("www.example.com.", dns.TypeA, false))
-	waitFor(t, "probe", func() bool { return r.infra.dotStatus(ex) == dotOK })
+	waitFor(t, "probe", func() bool { return r.infra.status(ex, protoDoT) == encryptedOK })
 
 	srv.dotBreak = true
 	resp := resolve(t, r, query("other.example.com.", dns.TypeA, false))
 	if len(answerOf(resp, dns.TypeA)) != 1 {
 		t.Fatalf("unexpected response %v", resp)
 	}
-	if r.infra.dotStatus(ex) != dotFailed {
+	if r.infra.status(ex, protoDoT) != encryptedFailed {
 		t.Fatal("dot failure not recorded")
 	}
 }
@@ -89,7 +92,7 @@ func TestDoTDisabledByDefault(t *testing.T) {
 	r := e.resolver()
 	resolve(t, r, query("www.example.com.", dns.TypeA, false))
 	time.Sleep(20 * time.Millisecond)
-	if e.net.probes.Load() != 0 {
+	if e.net.count(func(q fakeQuery) bool { return q.proto == protoDoT }) != 0 {
 		t.Fatal("probe sent with opportunistic dot disabled")
 	}
 }
@@ -114,6 +117,9 @@ func TestDoTRealHandshake(t *testing.T) {
 			m.Authoritative = true
 			a, _ := dns.NewRR(q.Question[0].Name + " 60 IN A 192.0.2.99")
 			m.Answer = []dns.RR{a}
+			if q.Question[0].Qtype == dns.TypeSOA && q.Question[0].Name == "dot.test." {
+				m.Answer = mustParseRRs("dot.test. 60 SOA ns.dot.test. admin.dot.test. 1 60 60 60 60\n")
+			}
 			w.WriteMsg(m)
 		}),
 	}
@@ -133,7 +139,10 @@ func TestDoTRealHandshake(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	addr := netip.MustParseAddr("127.0.0.1")
-	if err := ex.probeDoT(ctx, addr); err != nil {
+	if err := probeAuthority(ctx, ex, addr, "wrong.test.", protoDoT); err == nil {
+		t.Fatal("accepted non-SOA response over TLS")
+	}
+	if err := probeAuthority(ctx, ex, addr, "dot.test.", protoDoT); err != nil {
 		t.Fatalf("probe failed: %v", err)
 	}
 	q := new(dns.Msg)
@@ -164,7 +173,47 @@ func TestDoTRealHandshake(t *testing.T) {
 	port, _ = strconv.Atoi(portStr)
 	ex2 := newNetExchanger(d, zap.NewNop())
 	ex2.dotPort = uint16(port)
-	if err := ex2.probeDoT(ctx, addr); err == nil {
+	defer ex2.close()
+	if err := probeAuthority(ctx, ex2, addr, "dot.test.", protoDoT); err == nil {
 		t.Fatal("probe succeeded against a non-tls port")
+	}
+}
+
+func TestProbeRequiresAuthoritativeSOA(t *testing.T) {
+	for _, kind := range []string{"empty", "not authoritative", "wrong zone", "truncated", "valid"} {
+		t.Run(kind, func(t *testing.T) {
+			e := newTestEnv(t)
+			s := e.net.server(addrInsecure)
+			s.dot = true
+			s.handler = func(q *dns.Msg) *dns.Msg {
+				m := e.zones["insecure.com."].Answer(q)
+				if q.Question[0].Qtype == dns.TypeSOA {
+					if q.RecursionDesired || q.IsEdns0() != nil || q.Question[0].Name != "insecure.com." {
+						t.Error("unexpected probe question")
+					}
+					switch kind {
+					case "empty":
+						m.Answer = nil
+					case "not authoritative":
+						m.Authoritative = false
+					case "wrong zone":
+						m.Answer = mustParseRRs("other. 300 SOA ns.other. host.other. 1 60 60 60 60\n")
+					case "truncated":
+						m.Truncated = true
+					}
+				}
+				return m
+			}
+			r := e.resolver(dotOn)
+			resolve(t, r, ecsQuery("www.insecure.com.", dns.TypeA))
+			a := netip.MustParseAddr(addrInsecure)
+			waitFor(t, "probe", func() bool { return r.infra.status(a, protoDoT) != encryptedUnknown })
+			if (r.infra.status(a, protoDoT) == encryptedOK) != (kind == "valid") {
+				t.Fatalf("wrong probe result for %s", kind)
+			}
+			if n := e.net.count(func(q fakeQuery) bool { return q.addr == a && q.proto == protoDoT && q.qtype == dns.TypeSOA && !q.ecs }); n != 1 {
+				t.Fatalf("sent %d SOA probes", n)
+			}
+		})
 	}
 }

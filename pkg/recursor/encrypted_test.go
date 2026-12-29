@@ -1,0 +1,184 @@
+package recursor
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+func (in *infra) status(addr netip.Addr, p proto) encryptedState {
+	s := in.get(addr)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.transport(p).status(in.now())
+}
+
+func encryptedOn(o *Opts) {
+	o.OpportunisticDoQ = true
+	o.OpportunisticDoT = true
+}
+
+func TestEncryptedFailover(t *testing.T) {
+	synctest.Test(t, checkEncryptedFailover)
+}
+
+func checkEncryptedFailover(t *testing.T) {
+	e := newTestEnv(t)
+	s := e.net.server(addrInsecure)
+	s.dot, s.doq = true, true
+	s.delay = 5 * time.Millisecond
+	r := e.resolver(encryptedOn)
+	a := netip.MustParseAddr(addrInsecure)
+	resolve(t, r, query("www.insecure.com.", dns.TypeA, false))
+	waitFor(t, "encrypted probes", func() bool {
+		return r.infra.status(a, protoDoT) == encryptedOK && r.infra.status(a, protoDoQ) == encryptedOK
+	})
+	before := r.Stats()
+	if before.DoTProbeSuccesses == 0 || before.DoQProbeSuccesses == 0 {
+		t.Fatal(before)
+	}
+	ask := func(name string, want ...proto) {
+		t.Helper()
+		e.net.reset()
+		resolve(t, r, query(name+".insecure.com.", dns.TypeA, false))
+		var got []proto
+		for _, q := range e.net.queries() {
+			if q.addr == a {
+				got = append(got, q.proto)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v want %v", got, want)
+		}
+	}
+	ask("first", protoDoQ)
+	s.doqBreak = true
+	ask("second", protoDoQ, protoDoT)
+	s.dotBreak = true
+	ask("third", protoDoT, protoUDP)
+	ask("last", protoUDP)
+	after := r.Stats()
+	if after.DoTQueries-before.DoTQueries != 2 || after.DoQQueries-before.DoQQueries != 2 ||
+		after.DoTSuccesses-before.DoTSuccesses != 1 || after.DoQSuccesses-before.DoQSuccesses != 1 ||
+		after.PlaintextFallbacks-before.PlaintextFallbacks != 1 || after.UpstreamResponses-before.UpstreamResponses != 4 ||
+		after.EncryptedRatio != float64(after.DoTSuccesses+after.DoQSuccesses)/float64(after.UpstreamResponses) {
+		t.Fatalf("before %+v after %+v", before, after)
+	}
+}
+
+func TestEncryptedSelection(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver(dotOn)
+	a, b := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+	const zone = "example."
+	in := r.infra
+	for range 12 {
+		in.success(a, zone, dns.TypeA, 20*time.Millisecond)
+		in.success(b, zone, dns.TypeA, 35*time.Millisecond)
+	}
+	in.setEncrypted(in.get(b), protoDoT, true, 0)
+	pick := func(avoid map[netip.Addr]bool) netip.Addr {
+		chosen, _ := in.pick([]netip.Addr{a, b}, zone, dns.TypeA, avoid, 2)
+		return chosen[0]
+	}
+	for range 100 {
+		if pick(nil) != b || pick(map[netip.Addr]bool{b: true}) != a {
+			t.Fatal("incorrect encrypted preference")
+		}
+	}
+	before := in.timeout(b, zone, dns.TypeA)
+	in.encryptedSuccess(b, protoDoT, retryKey{zone, dns.TypeA}, time.Second)
+	if in.timeout(b, zone, dns.TypeA) != before || pick(nil) != a {
+		t.Fatal("encrypted RTT changed UDP timeout or overrode faster authority")
+	}
+}
+
+func TestEncryptedProbeLifecycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		a := netip.MustParseAddr(addrInsecure)
+		s := e.net.server(addrInsecure)
+		s.timeout = true
+		r := e.resolver(func(o *Opts) { o.OpportunisticDoQ = true })
+		for range 64 {
+			go r.startProbe(a, "insecure.com.", protoDoQ)
+		}
+		synctest.Wait()
+		if e.net.countTo(addrInsecure) != 1 || r.Stats().DoQProbes != 1 {
+			t.Fatal("concurrent probes were not coalesced")
+		}
+		r.Close()
+		r.startProbe(a, "insecure.com.", protoDoQ)
+		synctest.Wait()
+		if r.infra.status(a, protoDoQ) != encryptedUnknown || r.Stats().DoQProbes != 1 || len(r.probeSem) != 0 {
+			t.Fatal("probe outlived shutdown or recorded a cancelled attempt")
+		}
+	})
+}
+
+func TestEncryptedCanceledQuery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		a := netip.MustParseAddr(addrInsecure)
+		e.net.server(addrInsecure).timeout = true
+		r := e.resolver(func(o *Opts) { o.OpportunisticDoQ = true })
+		r.infra.setEncrypted(r.infra.get(a), protoDoQ, true, 0)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		defer cancel()
+		_, err := r.exchangeOnce(ctx, a, "insecure.com.", query("www.insecure.com.", dns.TypeA, false))
+		if !errors.Is(err, context.DeadlineExceeded) || r.infra.status(a, protoDoQ) != encryptedOK ||
+			r.Stats().PlaintextFallbacks != 0 || r.Stats().DoTProbes != 0 || e.net.countTo(addrInsecure) != 1 {
+			t.Fatalf("cancelled exchange: %v %+v", err, r.Stats())
+		}
+	})
+}
+
+func TestEncryptedProtocolRTT(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		a := netip.MustParseAddr(addrInsecure)
+		s := e.net.server(addrInsecure)
+		s.dot, s.doq = true, true
+		r := e.resolver(encryptedOn)
+		for _, p := range []proto{protoDoQ, protoDoT} {
+			s.delay = 400 * time.Millisecond
+			if p == protoDoT {
+				s.delay = 20 * time.Millisecond
+			}
+			r.startProbe(a, "insecure.com.", p)
+			synctest.Wait()
+			time.Sleep(s.delay)
+			synctest.Wait()
+		}
+		if plan := r.infra.plan(a); plan.ready[0].proto != protoDoT || plan.ready[1].proto != protoDoQ {
+			t.Fatalf("slow probe preferred: %+v", plan)
+		}
+		key := retryKey{"insecure.com.", dns.TypeA}
+		for range 12 {
+			r.infra.encryptedSuccess(a, protoDoT, key, 600*time.Millisecond)
+			r.infra.encryptedSuccess(a, protoDoQ, key, 30*time.Millisecond)
+		}
+		plan := r.infra.plan(a)
+		if plan.ready[0].proto != protoDoQ || plan.ready[0].timeout >= plan.ready[1].timeout || r.infra.timeout(a, key.zone, key.qtype) != unknownTimeout {
+			t.Fatalf("incorrect independent timeouts: %+v", plan)
+		}
+	})
+}
+
+func TestEncryptedZeroProbeRTT(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver(encryptedOn)
+	a := netip.MustParseAddr(addrInsecure)
+	s := r.infra.get(a)
+	r.infra.setEncrypted(s, protoDoQ, true, 0)
+	r.infra.setEncrypted(s, protoDoT, true, time.Millisecond)
+	if got := r.infra.plan(a).ready[0].proto; got != protoDoQ {
+		t.Fatalf("zero duration probe treated as unknown: %v", got)
+	}
+}

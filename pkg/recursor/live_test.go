@@ -120,7 +120,7 @@ func TestLiveOpportunisticDoT(t *testing.T) {
 	ok := false
 	for !ok && time.Now().Before(deadline) {
 		for _, a := range addrs {
-			if r.infra.dotStatus(a) == dotOK {
+			if r.infra.status(a, protoDoT) == encryptedOK {
 				ok = true
 			}
 		}

@@ -36,6 +36,8 @@ type Args struct {
 	LocalRootSource        string `yaml:"local_root_source"`
 	LocalRootFile          string `yaml:"local_root_file"`
 	OpportunisticDoT       bool   `yaml:"opportunistic_dot"`
+	OpportunisticDoQ       bool   `yaml:"opportunistic_doq"`
+	EncryptedCacheFile     string `yaml:"encrypted_cache_file"`
 	Prefetch               bool   `yaml:"prefetch"`
 	PrefetchKey            bool   `yaml:"prefetch_key"`
 	AutoTrustAnchor        string `yaml:"auto_trust_anchor_file"`
@@ -69,6 +71,8 @@ func newOpts(bp *coremain.BP, args *Args) (recursor.Opts, error) {
 		LocalRootSource:        args.LocalRootSource,
 		LocalRootFile:          args.LocalRootFile,
 		OpportunisticDoT:       args.OpportunisticDoT,
+		OpportunisticDoQ:       args.OpportunisticDoQ,
+		EncryptedCacheFile:     args.EncryptedCacheFile,
 		Prefetch:               args.Prefetch,
 		PrefetchKey:            args.PrefetchKey,
 		AutoTrustFile:          args.AutoTrustAnchor,
@@ -139,7 +143,17 @@ func (p *recursive) collectors() []prometheus.Collector {
 		counter("hedged_query_total", "The total number of delayed parallel server attempts", func(s recursor.Stats) uint64 { return s.HedgedQueries }),
 		counter("ipv4_fallback_total", "The total number of iterative steps answered over IPv4 after starting over IPv6", func(s recursor.Stats) uint64 { return s.IPv4Fallbacks }),
 		counter("ipv6_fallback_total", "The total number of iterative steps answered over IPv6 after starting over IPv4", func(s recursor.Stats) uint64 { return s.IPv6Fallbacks }),
-		counter("upstream_dot_query_total", "The total number of queries sent to authoritative servers over DoT", func(s recursor.Stats) uint64 { return s.DoTQueries }),
+		counter("upstream_dot_query_total", "The total number of DoT query attempts excluding probes", func(s recursor.Stats) uint64 { return s.DoTQueries }),
+		counter("upstream_doq_query_total", "The total number of DoQ query attempts excluding probes", func(s recursor.Stats) uint64 { return s.DoQQueries }),
+		counter("upstream_dot_success_total", "The total number of usable DoT responses excluding probes", func(s recursor.Stats) uint64 { return s.DoTSuccesses }),
+		counter("upstream_doq_success_total", "The total number of usable DoQ responses excluding probes", func(s recursor.Stats) uint64 { return s.DoQSuccesses }),
+		counter("upstream_dot_probe_total", "The total number of authoritative DoT probes", func(s recursor.Stats) uint64 { return s.DoTProbes }),
+		counter("upstream_doq_probe_total", "The total number of authoritative DoQ probes", func(s recursor.Stats) uint64 { return s.DoQProbes }),
+		counter("upstream_dot_probe_success_total", "The total number of DoT probes with a valid authoritative SOA response", func(s recursor.Stats) uint64 { return s.DoTProbeSuccesses }),
+		counter("upstream_doq_probe_success_total", "The total number of DoQ probes with a valid authoritative SOA response", func(s recursor.Stats) uint64 { return s.DoQProbeSuccesses }),
+		counter("upstream_plaintext_fallback_total", "The total number of fallbacks to plaintext after encrypted attempts failed", func(s recursor.Stats) uint64 { return s.PlaintextFallbacks }),
+		counter("upstream_response_total", "The total number of usable non-truncated upstream responses excluding probes", func(s recursor.Stats) uint64 { return s.UpstreamResponses }),
+		gauge("upstream_encrypted_ratio", "Fraction of usable upstream responses received over DoT or DoQ since startup, excluding probes", func(s recursor.Stats) float64 { return s.EncryptedRatio }),
 		counter("cache_hit_total", "The total number of lookups answered by the internal cache", func(s recursor.Stats) uint64 { return s.CacheHits }),
 		counter("dnssec_secure_total", "The total number of answers validated as secure", func(s recursor.Stats) uint64 { return s.Secure }),
 		counter("dnssec_insecure_total", "The total number of answers validated as insecure", func(s recursor.Stats) uint64 { return s.Insecure }),

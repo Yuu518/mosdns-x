@@ -214,6 +214,9 @@ func (r *Resolver) startCacheCleanup() {
 			case <-t.C:
 				r.cache.cleanShard(i)
 				r.infra.cleanShard(i)
+				if i == cacheShards-1 {
+					r.saveEncryptedCache()
+				}
 			}
 		}
 	}()

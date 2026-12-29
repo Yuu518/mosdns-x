@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,6 +38,8 @@ type fakeServer struct {
 	inject      []dns.RR
 	dot         bool
 	dotBreak    bool
+	doq         bool
+	doqBreak    bool
 	handler     func(q *dns.Msg) *dns.Msg
 }
 
@@ -46,7 +47,6 @@ type fakeNet struct {
 	mu      sync.Mutex
 	servers map[netip.Addr]*fakeServer
 	log     []fakeQuery
-	probes  atomic.Int64
 }
 
 func newFakeNet() *fakeNet {
@@ -126,6 +126,9 @@ func (n *fakeNet) exchange(ctx context.Context, addr netip.Addr, q *dns.Msg, p p
 	}
 	if p == protoDoT && (!s.dot || s.dotBreak) {
 		return nil, errors.New("fake: dot connection refused")
+	}
+	if p == protoDoQ && (!s.doq || s.doqBreak) {
+		return nil, errors.New("fake: doq connection refused")
 	}
 	if s.delay > 0 {
 		select {
@@ -207,17 +210,6 @@ func stripType(rrs []dns.RR, t uint16) []dns.RR {
 		}
 	}
 	return out
-}
-
-func (n *fakeNet) probeDoT(ctx context.Context, addr netip.Addr) error {
-	n.probes.Add(1)
-	n.mu.Lock()
-	s := n.servers[addr]
-	n.mu.Unlock()
-	if s != nil && s.dot {
-		return nil
-	}
-	return errors.New("fake: no dot")
 }
 
 func (n *fakeNet) close() error {

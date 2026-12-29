@@ -26,6 +26,7 @@ const (
 	protoUDP proto = iota
 	protoTCP
 	protoDoT
+	protoDoQ
 )
 
 const (
@@ -40,8 +41,12 @@ var errMismatch = errors.New("recursor: response does not match the query")
 
 type exchanger interface {
 	exchange(ctx context.Context, addr netip.Addr, q *dns.Msg, p proto) (*dns.Msg, error)
-	probeDoT(ctx context.Context, addr netip.Addr) error
 	close() error
+}
+
+type streamClient interface {
+	ExchangeContext(context.Context, *dns.Msg) (*dns.Msg, error)
+	Close() error
 }
 
 type streamKey struct {
@@ -57,7 +62,7 @@ type netExchanger struct {
 
 	mu      sync.Mutex
 	closed  bool
-	streams *lru.LRU[streamKey, *transport.Transport]
+	streams *lru.LRU[streamKey, streamClient]
 }
 
 func newNetExchanger(d D.Dialer, logger *zap.Logger) *netExchanger {
@@ -66,7 +71,7 @@ func newNetExchanger(d D.Dialer, logger *zap.Logger) *netExchanger {
 		logger:  logger,
 		port:    dnsPort,
 		dotPort: dotPort,
-		streams: lru.NewLRU[streamKey, *transport.Transport](streamTransportsMax, func(_ streamKey, t *transport.Transport) {
+		streams: lru.NewLRU[streamKey, streamClient](streamTransportsMax, func(_ streamKey, t streamClient) {
 			t.Close()
 		}),
 	}
@@ -82,7 +87,7 @@ func matchResponse(q, r *dns.Msg) bool {
 
 func (e *netExchanger) exchange(ctx context.Context, addr netip.Addr, q *dns.Msg, p proto) (*dns.Msg, error) {
 	switch p {
-	case protoTCP, protoDoT:
+	case protoTCP, protoDoT, protoDoQ:
 		return e.exchangeStream(ctx, streamKey{addr, p}, q)
 	}
 	return e.exchangeUDP(ctx, addr, q)
@@ -148,13 +153,18 @@ func (e *netExchanger) dialTLS(ctx context.Context, addr netip.Addr) (net.Conn, 
 	return tc, nil
 }
 
-func (e *netExchanger) streamTransport(key streamKey) (*transport.Transport, error) {
+func (e *netExchanger) streamTransport(key streamKey) (streamClient, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
 		return nil, errClosed
 	}
 	if t, ok := e.streams.Get(key); ok {
+		return t, nil
+	}
+	if key.proto == protoDoQ {
+		t := &doqTransport{dialer: e.dialer, addr: netip.AddrPortFrom(key.addr, e.dotPort)}
+		e.streams.Add(key, t)
 		return t, nil
 	}
 	t, err := transport.NewTransport(transport.Opts{
@@ -193,18 +203,29 @@ func (e *netExchanger) exchangeStream(ctx context.Context, key streamKey, q *dns
 	return r, nil
 }
 
-func (e *netExchanger) probeDoT(ctx context.Context, addr netip.Addr) error {
-	c, err := e.dialTLS(ctx, addr)
+func probeAuthority(ctx context.Context, ex exchanger, addr netip.Addr, zone string, p proto) error {
+	q := new(dns.Msg)
+	q.SetQuestion(zone, dns.TypeSOA)
+	q.RecursionDesired = false
+	resp, err := ex.exchange(ctx, addr, q, p)
 	if err != nil {
 		return err
 	}
-	return c.Close()
+	if resp == nil || !matchResponse(q, resp) || resp.Opcode != dns.OpcodeQuery || resp.Rcode != dns.RcodeSuccess || !resp.Authoritative || resp.Truncated {
+		return errMismatch
+	}
+	for _, rr := range resp.Answer {
+		if soa, ok := rr.(*dns.SOA); ok && soa.Hdr.Class == dns.ClassINET && strings.EqualFold(soa.Hdr.Name, zone) {
+			return nil
+		}
+	}
+	return errMismatch
 }
 
 func (e *netExchanger) close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.closed = true
-	e.streams.Clean(func(streamKey, *transport.Transport) bool { return true })
+	e.streams.Clean(func(streamKey, streamClient) bool { return true })
 	return nil
 }
