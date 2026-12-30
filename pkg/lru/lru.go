@@ -58,13 +58,11 @@ func (q *LRU[K, V]) Add(key K, v V) {
 		return
 	}
 
-	o := q.Len() - q.maxSize + 1
-	for o > 0 {
+	if q.Len() >= q.maxSize {
 		key, v, _ := q.PopOldest()
 		if q.onEvict != nil {
 			q.onEvict(key, v)
 		}
-		o--
 	}
 
 	e := list.NewElem(KV[K, V]{

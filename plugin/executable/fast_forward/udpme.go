@@ -55,12 +55,12 @@ func (u *udpmeUpstream) Exchange(ctx context.Context, m *dns.Msg) (*dns.Msg, err
 		ddl = time.Now().Add(time.Second * 3)
 	}
 
-	if m.IsEdns0() != nil {
-		return u.exchangeOPTM(ctx, m, ddl)
+	if opt := m.IsEdns0(); opt != nil {
+		return u.exchangeOPTM(ctx, m, opt.UDPSize(), ddl)
 	}
 	mc := m.Copy()
 	mc.SetEdns0(512, false)
-	r, err := u.exchangeOPTM(ctx, mc, ddl)
+	r, err := u.exchangeOPTM(ctx, mc, 512, ddl)
 	if err != nil {
 		return nil, err
 	}
@@ -68,20 +68,17 @@ func (u *udpmeUpstream) Exchange(ctx context.Context, m *dns.Msg) (*dns.Msg, err
 	return r, nil
 }
 
-func (u *udpmeUpstream) exchangeOPTM(ctx context.Context, m *dns.Msg, ddl time.Time) (*dns.Msg, error) {
+func (u *udpmeUpstream) exchangeOPTM(ctx context.Context, m *dns.Msg, udpSize uint16, ddl time.Time) (*dns.Msg, error) {
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "udp", u.addr)
 	if err != nil {
 		return nil, err
 	}
-	c := &dns.Conn{Conn: conn}
+	c := &dns.Conn{Conn: conn, UDPSize: udpSize}
 	defer c.Close()
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 	c.SetDeadline(ddl)
-	if opt := m.IsEdns0(); opt != nil {
-		c.UDPSize = opt.UDPSize()
-	}
 
 	if err := c.WriteMsg(m); err != nil {
 		return nil, err

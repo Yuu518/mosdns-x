@@ -86,9 +86,9 @@ func RunMosdns(cfg *Config) error {
 
 	// Init data manager
 	dupTag := make(map[string]struct{})
-	for _, dpc := range cfg.DataProviders {
+	for i, dpc := range cfg.DataProviders {
 		if len(dpc.Tag) == 0 {
-			continue
+			return fmt.Errorf("data provider #%d missing tag", i)
 		}
 		if _, ok := dupTag[dpc.Tag]; ok {
 			return fmt.Errorf("duplicated provider tag %s", dpc.Tag)
@@ -115,7 +115,7 @@ func RunMosdns(cfg *Config) error {
 	dupTag = make(map[string]struct{})
 	for i, pc := range cfg.Plugins {
 		if len(pc.Type) == 0 || len(pc.Tag) == 0 {
-			continue
+			return fmt.Errorf("plugin #%d missing tag or type", i)
 		}
 		if _, dup := dupTag[pc.Tag]; dup {
 			return fmt.Errorf("duplicated plugin tag %s", pc.Tag)

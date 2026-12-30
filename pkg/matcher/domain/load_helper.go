@@ -323,8 +323,9 @@ func NewV2rayDomainDat(v *v2data.GeoSiteList, filters ...*V2filter) (*MixMatcher
 }
 
 func BuildDomainMatcher(domains []*v2data.Domain, attrs []string, m *MixMatcher[struct{}]) (*MixMatcher[struct{}], error) {
-	am := make(map[string]struct{})
+	var am map[string]struct{}
 	if len(attrs) > 0 {
+		am = make(map[string]struct{}, len(attrs))
 		for _, attr := range attrs {
 			am[attr] = struct{}{}
 		}
@@ -364,10 +365,6 @@ getDomainLoop:
 		}
 
 		sm := m.GetSubMatcher(subMatcherType)
-		if sm == nil {
-			return nil, fmt.Errorf("invalid MixMatcher, missing submatcher %s", subMatcherType)
-		}
-
 		if err := sm.Add(d.Value, struct{}{}); err != nil {
 			return nil, fmt.Errorf("failed to load value %s, %w", d.Value, err)
 		}

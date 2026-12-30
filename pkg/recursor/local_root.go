@@ -354,10 +354,10 @@ func (r *Resolver) parseRootZone(raw []byte) (*rootZone, error) {
 }
 
 func (l *localRoot) answer(qn string, qt uint16) *dns.Msg {
-	if !l.active() {
+	z := l.current()
+	if z == nil || !l.r.now().Before(z.fetched.Add(z.expire)) {
 		return nil
 	}
-	z := l.current()
 	m := new(dns.Msg)
 	m.Response = true
 	m.Authoritative = true
@@ -463,7 +463,7 @@ func (l *localRoot) dial(ctx context.Context, network, addr string) (net.Conn, e
 			return nil, err
 		}
 	}
-	var lastErr error = fmt.Errorf("no address for %s", host)
+	var lastErr error
 	for _, a := range addrs {
 		c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(a.String(), port))
 		if err == nil {

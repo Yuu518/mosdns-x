@@ -157,10 +157,6 @@ func ProbServerPipeline(addr string) error {
 	defer c.Close()
 
 	conn := dns.Conn{Conn: c}
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
 	domains := make([]string, 0)
 	for i := 0; i < 4; i++ {
 		b := make([]byte, 8)

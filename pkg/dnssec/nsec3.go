@@ -35,9 +35,6 @@ func nsec3OwnerHash(n *dns.NSEC3) string {
 }
 
 func newNSEC3Set(recs []*dns.NSEC3) *nsec3Set {
-	if len(recs) == 0 {
-		return nil
-	}
 	first := recs[0]
 	s := &nsec3Set{
 		zone:   nsec3Zone(first),

@@ -68,11 +68,7 @@ type SocksAddr struct {
 
 func ParseSocksAddr(s string) (*SocksAddr, error) {
 	if addrPort, err := netip.ParseAddrPort(s); err == nil {
-		if addrPort.Addr().Is4In6() {
-			return &SocksAddr{addr: addrPort.Addr().Unmap(), port: addrPort.Port()}, nil
-		} else {
-			return &SocksAddr{addr: addrPort.Addr(), port: addrPort.Port()}, nil
-		}
+		return &SocksAddr{addr: addrPort.Addr().Unmap(), port: addrPort.Port()}, nil
 	} else if !strings.Contains(s, ":") {
 		return nil, fmt.Errorf("invalid socksaddr")
 	} else {
@@ -98,11 +94,7 @@ func SocksAddrFromAddrPort(addrPort netip.AddrPort) *SocksAddr {
 }
 
 func (s *SocksAddr) SetAddr(addr netip.Addr) {
-	if addr.Is4In6() {
-		s.addr = addr.Unmap()
-	} else {
-		s.addr = addr
-	}
+	s.addr = addr.Unmap()
 }
 
 func (s *SocksAddr) SetFqdn(fqdn string) {

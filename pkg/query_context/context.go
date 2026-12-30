@@ -97,11 +97,12 @@ func (m *RequestMeta) GetServerName() string {
 // All Context funcs are not safe for concurrent use.
 type Context struct {
 	// init at beginning
-	startTime     time.Time // when this Context was created
-	q             *dns.Msg
-	originalQuery *dns.Msg
-	id            uint32 // additional uint to distinguish duplicated msg
-	reqMeta       *RequestMeta
+	startTime   time.Time // when this Context was created
+	q           *dns.Msg
+	origEDNS0   bool
+	origPadding bool
+	id          uint32 // additional uint to distinguish duplicated msg
+	reqMeta     *RequestMeta
 
 	r     *dns.Msg
 	marks map[uint]struct{}
@@ -124,12 +125,19 @@ func NewContext(q *dns.Msg, meta *RequestMeta) *Context {
 		meta = zeroRequestMeta
 	}
 
+	var origEDNS0, origPadding bool
+	if opt := q.IsEdns0(); opt != nil {
+		origEDNS0 = true
+		origPadding = dnsutils.GetEDNS0Option(opt, dns.EDNS0PADDING) != nil
+	}
+
 	ctx := &Context{
-		q:             q,
-		originalQuery: q.Copy(),
-		reqMeta:       meta,
-		id:            atomic.AddUint32(&contextUid, 1),
-		startTime:     time.Now(),
+		q:           q,
+		origEDNS0:   origEDNS0,
+		origPadding: origPadding,
+		reqMeta:     meta,
+		id:          atomic.AddUint32(&contextUid, 1),
+		startTime:   time.Now(),
 	}
 
 	return ctx
@@ -160,11 +168,12 @@ func (ctx *Context) Q() *dns.Msg {
 	return ctx.q
 }
 
-// OriginalQuery returns the copied original query msg a that created the Context.
-// It always returns a non-nil msg.
-// The returned msg SHOULD NOT be modified.
-func (ctx *Context) OriginalQuery() *dns.Msg {
-	return ctx.originalQuery
+func (ctx *Context) OrigEDNS0() bool {
+	return ctx.origEDNS0
+}
+
+func (ctx *Context) OrigPadding() bool {
+	return ctx.origPadding
 }
 
 // ReqMeta returns the request metadata. It always returns a non-nil RequestMeta.
@@ -220,7 +229,8 @@ func (ctx *Context) CopyQuery() *Context {
 func (ctx *Context) copyQueryTo(d *Context) {
 	d.startTime = ctx.startTime
 	d.q = ctx.q.Copy()
-	d.originalQuery = ctx.originalQuery
+	d.origEDNS0 = ctx.origEDNS0
+	d.origPadding = ctx.origPadding
 	d.reqMeta = ctx.reqMeta
 	d.id = ctx.id
 }

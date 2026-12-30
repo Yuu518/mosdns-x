@@ -30,6 +30,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/quic-go/quic-go"
 	eTLS "gitlab.com/go-extension/tls"
+	"go.uber.org/zap"
 
 	"github.com/pmkol/mosdns-x/pkg/utils"
 )
@@ -48,7 +49,7 @@ func calculateTimeUntilMidnight() time.Duration {
 	return nextMidnight.Sub(now)
 }
 
-func tryCreateWatchCert[T tls.Certificate | eTLS.Certificate](certFile string, keyFile string, createFunc func(string, string) (T, error)) (*cert[T], error) {
+func tryCreateWatchCert[T tls.Certificate | eTLS.Certificate](certFile string, keyFile string, logger *zap.Logger, createFunc func(string, string) (T, error)) (*cert[T], error) {
 	c, err := createFunc(certFile, keyFile)
 	if err != nil {
 		return nil, err
@@ -56,20 +57,32 @@ func tryCreateWatchCert[T tls.Certificate | eTLS.Certificate](certFile string, k
 	cc := new(cert[T])
 	cc.p.Store(&c)
 	reload := func() {
-		if c, err := createFunc(certFile, keyFile); err == nil {
-			cc.p.Store(&c)
-		}
-	}
-	go func() {
-		watcher, err := fsnotify.NewWatcher()
+		c, err := createFunc(certFile, keyFile)
 		if err != nil {
+			logger.Warn("failed to reload certificate", zap.String("cert", certFile), zap.String("key", keyFile), zap.Error(err))
 			return
 		}
-		defer watcher.Close()
-		certDir, keyDir := filepath.Dir(certFile), filepath.Dir(keyFile)
-		_ = watcher.Add(certDir)
-		if keyDir != certDir {
-			_ = watcher.Add(keyDir)
+		cc.p.Store(&c)
+	}
+	go func() {
+		var watcherEvents <-chan fsnotify.Event
+		var watcherErrors <-chan error
+		watcher, err := fsnotify.NewWatcher()
+		if err != nil {
+			logger.Warn("failed to create cert watcher, falling back to daily reload", zap.Error(err))
+		} else {
+			defer watcher.Close()
+			certDir, keyDir := filepath.Dir(certFile), filepath.Dir(keyFile)
+			if err := watcher.Add(certDir); err != nil {
+				logger.Warn("failed to watch cert dir", zap.String("dir", certDir), zap.Error(err))
+			}
+			if keyDir != certDir {
+				if err := watcher.Add(keyDir); err != nil {
+					logger.Warn("failed to watch key dir", zap.String("dir", keyDir), zap.Error(err))
+				}
+			}
+			watcherEvents = watcher.Events
+			watcherErrors = watcher.Errors
 		}
 		certName, keyName := filepath.Base(certFile), filepath.Base(keyFile)
 
@@ -80,9 +93,10 @@ func tryCreateWatchCert[T tls.Certificate | eTLS.Certificate](certFile string, k
 		defer dailyCheckTimer.Stop()
 		for {
 			select {
-			case e, ok := <-watcher.Events:
+			case e, ok := <-watcherEvents:
 				if !ok {
-					return
+					watcherEvents = nil
+					continue
 				}
 				if e.Op == fsnotify.Chmod {
 					continue
@@ -91,10 +105,12 @@ func tryCreateWatchCert[T tls.Certificate | eTLS.Certificate](certFile string, k
 					continue
 				}
 				reloadTimer.Reset(time.Second)
-			case _, ok := <-watcher.Errors:
+			case err, ok := <-watcherErrors:
 				if !ok {
-					return
+					watcherErrors = nil
+					continue
 				}
+				logger.Warn("cert watcher error", zap.Error(err))
 			case <-reloadTimer.C:
 				reload()
 			case <-dailyCheckTimer.C:
@@ -110,7 +126,7 @@ func (s *Server) CreateQUICListner(conn net.PacketConn, nextProtos []string) (*q
 	if s.opts.Cert == "" || s.opts.Key == "" {
 		return nil, errors.New("missing certificate for tls listener")
 	}
-	c, err := tryCreateWatchCert(s.opts.Cert, s.opts.Key, tls.LoadX509KeyPair)
+	c, err := tryCreateWatchCert(s.opts.Cert, s.opts.Key, s.opts.Logger, tls.LoadX509KeyPair)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +148,7 @@ func (s *Server) CreateETLSListner(l net.Listener, nextProtos []string) (net.Lis
 	if s.opts.Cert == "" || s.opts.Key == "" {
 		return nil, errors.New("missing certificate for tls listener")
 	}
-	c, err := tryCreateWatchCert(s.opts.Cert, s.opts.Key, eTLS.LoadX509KeyPair)
+	c, err := tryCreateWatchCert(s.opts.Cert, s.opts.Key, s.opts.Logger, eTLS.LoadX509KeyPair)
 	if err != nil {
 		return nil, err
 	}

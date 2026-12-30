@@ -33,31 +33,11 @@ func GetTimer(t time.Duration) *time.Timer {
 	if !ok {
 		return time.NewTimer(t)
 	}
-	if !timer.Reset(t) {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
+	timer.Reset(t)
 	return timer
 }
 
 func ReleaseTimer(timer *time.Timer) {
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
+	timer.Stop()
 	timerPool.Put(timer)
-}
-
-func ResetAndDrainTimer(timer *time.Timer, d time.Duration) {
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
-	timer.Reset(d)
 }

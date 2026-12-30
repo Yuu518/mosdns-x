@@ -140,17 +140,11 @@ func ParseFallbackNode(
 	}
 
 	if c.StatLength > 0 {
-		if c.Threshold > c.StatLength {
-			c.Threshold = c.StatLength
-		}
-		fallbackECS.primaryST = newStatusTracker(c.Threshold, c.StatLength)
+		threshold := min(c.Threshold, c.StatLength)
+		fallbackECS.primaryST = newStatusTracker(threshold, c.StatLength)
 	}
 
-	if logger != nil {
-		fallbackECS.logger = logger
-	} else {
-		fallbackECS.logger = zap.NewNop()
-	}
+	fallbackECS.logger = logger
 
 	return fallbackECS, nil
 }

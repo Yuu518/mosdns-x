@@ -99,17 +99,15 @@ func (s *Server) ServeUDP(c net.PacketConn) error {
 				s.opts.Logger.Warn("handler err", zap.Error(err))
 				return
 			}
-			if r != nil {
-				r.Truncate(getUDPSize(q))
-				b, buf, err := pool.PackBuffer(r)
-				if err != nil {
-					s.opts.Logger.Error("failed to unpack handler's response", zap.Error(err), zap.Stringer("msg", r))
-					return
-				}
-				defer buf.Release()
-				if _, err := cmc.writeTo(b, localAddr, ifIndex, remoteAddr); err != nil && listenerCtx.Err() == nil {
-					s.opts.Logger.Warn("failed to write response", zap.Stringer("client", remoteAddr), zap.Error(err))
-				}
+			r.Truncate(getUDPSize(q))
+			b, buf, err := pool.PackBuffer(r)
+			if err != nil {
+				s.opts.Logger.Error("failed to unpack handler's response", zap.Error(err), zap.Stringer("msg", r))
+				return
+			}
+			defer buf.Release()
+			if _, err := cmc.writeTo(b, localAddr, ifIndex, remoteAddr); err != nil && listenerCtx.Err() == nil {
+				s.opts.Logger.Warn("failed to write response", zap.Stringer("client", remoteAddr), zap.Error(err))
 			}
 		}()
 	}

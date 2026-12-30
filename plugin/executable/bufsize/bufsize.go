@@ -21,6 +21,7 @@ package bufsize
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/pmkol/mosdns-x/coremain"
 	"github.com/pmkol/mosdns-x/pkg/executable_seq"
@@ -44,22 +45,11 @@ type bufSize struct {
 	size uint16
 }
 
-func (b *bufSize) getSize() uint16 {
-	if b.size < 512 {
-		return 512
-	}
-	if b.size > 4096 {
-		return 4096
-	}
-	return b.size
-}
-
 func (b *bufSize) Exec(ctx context.Context, qCtx *query_context.Context, next executable_seq.ExecutableChainNode) error {
 	q := qCtx.Q()
 	if opt := q.IsEdns0(); opt != nil {
-		maxSize := b.getSize()
-		if opt.UDPSize() > maxSize {
-			opt.SetUDPSize(maxSize)
+		if opt.UDPSize() > b.size {
+			opt.SetUDPSize(b.size)
 		}
 	}
 
@@ -67,8 +57,14 @@ func (b *bufSize) Exec(ctx context.Context, qCtx *query_context.Context, next ex
 }
 
 func Init(bp *coremain.BP, args interface{}) (p coremain.Plugin, err error) {
+	size := args.(*Args).Size
+	if size == 0 {
+		size = 512
+	} else if size < 512 || size > 4096 {
+		return nil, fmt.Errorf("invalid bufsize %d, must be within 512 - 4096", size)
+	}
 	return &bufSize{
 		BP:   bp,
-		size: args.(*Args).Size,
+		size: size,
 	}, nil
 }

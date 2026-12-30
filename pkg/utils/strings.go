@@ -47,9 +47,6 @@ func RemoveComment(s, symbol string) string {
 
 // SplitString2 split s to two parts by given symbol
 func SplitString2(s, symbol string) (s1 string, s2 string, ok bool) {
-	if len(symbol) == 0 {
-		return "", s, true
-	}
 	if i := strings.Index(s, symbol); i >= 0 {
 		return s[:i], s[i+len(symbol):], true
 	}

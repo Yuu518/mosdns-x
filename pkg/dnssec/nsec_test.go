@@ -178,3 +178,15 @@ func TestSignedZoneVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestProveWildcardZeroSigLabelsNSEC3(t *testing.T) {
+	z := newProofZone(t, dnssectest.DenialNSEC3, 0)
+	r := ask(t, z, "foo.w.example.", dns.TypeTXT)
+	_, nsec3s := denial(r)
+	if len(nsec3s) == 0 {
+		t.Fatal("expected nsec3 records")
+	}
+	if got := dnssec.ProveWildcard("foo.w.example.", 0, nil, nsec3s); got != dnssec.NotProven {
+		t.Fatalf("got %s, want NotProven", got)
+	}
+}

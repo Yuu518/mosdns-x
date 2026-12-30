@@ -20,7 +20,7 @@ func wireLabels(name string) [][]byte {
 	var ls [][]byte
 	for off := 0; off < n; {
 		l := int(buf[off])
-		if l == 0 || off+1+l > n {
+		if l == 0 {
 			break
 		}
 		lab := buf[off+1 : off+1+l]

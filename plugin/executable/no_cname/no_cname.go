@@ -61,7 +61,7 @@ func (t *noCNAME) Exec(
 	}
 
 	q := qCtx.Q()
-	if q == nil || len(q.Question) == 0 {
+	if len(q.Question) == 0 {
 		return nil
 	}
 	qName := q.Question[0].Name

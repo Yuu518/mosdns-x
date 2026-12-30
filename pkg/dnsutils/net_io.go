@@ -60,7 +60,6 @@ func ReadRawMsgFromTCP(c io.Reader) (*pool.Buffer, int, error) {
 		buf.Release()
 		return nil, n, err
 	}
-	buf.SetLen(nm)
 	return buf, n, nil
 }
 
@@ -116,7 +115,7 @@ func WriteMsgToUDP(c io.Writer, m *dns.Msg) (int, error) {
 
 func ReadMsgFromUDP(c io.Reader, bufSize int) (*dns.Msg, int, error) {
 	if bufSize < dns.MinMsgSize {
-		bufSize = dns.MinMsgSize
+		return nil, 0, fmt.Errorf("invalid udp buf size %d", bufSize)
 	}
 
 	buf := pool.GetBuf(bufSize)

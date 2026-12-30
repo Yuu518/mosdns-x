@@ -162,9 +162,6 @@ func (l *HPClientLimiter) ApplyMask(addr netip.Addr) netip.Prefix {
 // GC removes expired client ip entries from this HPClientLimiter.
 func (l *HPClientLimiter) GC(now time.Time) {
 	f := func(key netAddrHash, v *counter, ok bool) (newV *counter, setV, deleteV bool) {
-		if !ok {
-			return nil, false, false
-		}
 		return nil, false, v.startTime.Add(counterIdleTimeout).Before(now)
 	}
 	l.m.RangeDo(f)

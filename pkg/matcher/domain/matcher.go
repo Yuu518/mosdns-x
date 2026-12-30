@@ -263,11 +263,7 @@ func (m *MixMatcher[T]) GetSubMatcher(typ string) WriteableMatcher[T] {
 func (m *MixMatcher[T]) Add(s string, v T) error {
 	typ, pattern := m.splitTypeAndPattern(s)
 	if len(typ) == 0 {
-		if len(m.defaultMatcher) != 0 {
-			typ = m.defaultMatcher
-		} else {
-			typ = MatcherFull
-		}
+		typ = m.defaultMatcher
 	}
 	sm := m.GetSubMatcher(typ)
 	if sm == nil {
@@ -303,14 +299,7 @@ func (m *MixMatcher[T]) matchNormalized(s string) (v T, ok bool) {
 }
 
 func (m *MixMatcher[T]) Len() int {
-	sum := 0
-	for _, matcher := range [...]Matcher[T]{m.full, m.domain, m.regex, m.keyword} {
-		if matcher == nil {
-			continue
-		}
-		sum += matcher.Len()
-	}
-	return sum
+	return m.full.Len() + m.domain.Len() + m.regex.Len() + m.keyword.Len()
 }
 
 func (m *MixMatcher[T]) splitTypeAndPattern(s string) (string, string) {

@@ -291,7 +291,7 @@ func (c *cache) addNSECs(zone string, soa *rrset, sets []*rrset) {
 	now := c.now()
 	z.mu.Lock()
 	defer z.mu.Unlock()
-	if soa != nil && (z.soa == nil || soa.expire.After(z.soa.expire)) {
+	if z.soa == nil || soa.expire.After(z.soa.expire) {
 		z.replaceSet(&z.soa, soa)
 	}
 	for _, s := range sets {
@@ -482,8 +482,9 @@ func (c *cache) storeResult(name string, qtype uint16, res, previous *lookupResu
 			return
 		}
 		if !now.Before(n.expire) {
-			if previous != nil && len(n.soa.rrs) > 0 {
-				if soa, ok := n.soa.rrs[0].(*dns.SOA); ok && (soa.Minttl == 0 || n.soa.minTTL() == 0) {
+			if previous != nil {
+				soa := n.soa.rrs[0].(*dns.SOA)
+				if soa.Minttl == 0 || n.soa.minTTL() == 0 {
 					c.discardRefresh(previous, n.ecsOK)
 				}
 			}
@@ -503,7 +504,7 @@ func (c *cache) storeResult(name string, qtype uint16, res, previous *lookupResu
 			continue
 		}
 		if !now.Before(s.expire) {
-			if previous != nil && s.name == name && len(s.rrs) > 0 && s.minTTL() == 0 {
+			if previous != nil && s.name == name && s.minTTL() == 0 {
 				c.discardRefresh(previous, s.ecsOK)
 			}
 			continue

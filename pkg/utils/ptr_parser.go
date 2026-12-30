@@ -70,7 +70,7 @@ func reverse6(s string) (netip.Addr, error) {
 		}
 		b.WriteByte(s[r])
 		writen++
-		if writen != 0 && writen != 32 && writen%4 == 0 {
+		if writen != 32 && writen%4 == 0 {
 			b.WriteByte(':')
 		}
 	}

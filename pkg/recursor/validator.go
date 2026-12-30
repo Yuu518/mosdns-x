@@ -47,11 +47,10 @@ func (r *Resolver) validateChain(ctx context.Context, st *reqState, ch *chainRes
 	worst := secSecure
 	var ede uint16
 	var dnameSec secStatus
-	var dname *rrset
 	for _, s := range ch.sets {
 		var sec secStatus
 		var e uint16
-		if s.synth && dname != nil {
+		if s.synth {
 			sec = dnameSec
 		} else {
 			var err error
@@ -61,7 +60,7 @@ func (r *Resolver) validateChain(ctx context.Context, st *reqState, ch *chainRes
 			}
 		}
 		if s.rtype == dns.TypeDNAME {
-			dname, dnameSec = s, sec
+			dnameSec = sec
 		}
 		if sec > worst {
 			worst, ede = sec, e
@@ -117,27 +116,28 @@ func (r *Resolver) checkSet(ctx context.Context, st *reqState, s *rrset) (secSta
 	if zs.status != secSecure {
 		return zs.status, zs.ede, nil
 	}
-	if !dnssec.EqualNames(zs.zone, signer) {
+	if zs.zone != signer {
 		return secBogus, dns.ExtendedErrorCodeDNSBogus, nil
 	}
-	return r.verifySet(st, s, zs)
+	sec, ede := r.verifySet(st, s, zs)
+	return sec, ede, nil
 }
 
-func (r *Resolver) verifySet(st *reqState, s *rrset, zs *zoneSec) (secStatus, uint16, error) {
+func (r *Resolver) verifySet(st *reqState, s *rrset, zs *zoneSec) (secStatus, uint16) {
 	sig, err := dnssec.VerifyRRset(s.rrs, s.sigs, zs.keys, r.now(), st.vbudget)
 	if err != nil {
-		return secBogus, edeFor(err), nil
+		return secBogus, edeFor(err)
 	}
 	if int(sig.Labels) < dns.CountLabel(s.name) {
 		nsecs, nsec3s := r.verifyProofs(st, s.proof, zs)
 		switch dnssec.ProveWildcard(s.name, sig.Labels, nsecs, nsec3s) {
 		case dnssec.NotProven:
-			return secBogus, dns.ExtendedErrorCodeNSECMissing, nil
+			return secBogus, dns.ExtendedErrorCodeNSECMissing
 		case dnssec.ProvenInsecure:
-			return secInsecure, 0, nil
+			return secInsecure, 0
 		}
 	}
-	return secSecure, 0, nil
+	return secSecure, 0
 }
 
 func (r *Resolver) verifyProofs(st *reqState, proofs []*rrset, zs *zoneSec) ([]*dns.NSEC, []*dns.NSEC3) {
@@ -147,7 +147,7 @@ func (r *Resolver) verifyProofs(st *reqState, proofs []*rrset, zs *zoneSec) ([]*
 		sec, _ := p.status()
 		if sec == secUnchecked {
 			sec = secBogus
-			if dnssec.EqualNames(signerOf(p.sigs), zs.zone) {
+			if signerOf(p.sigs) == zs.zone {
 				if _, err := dnssec.VerifyRRset(p.rrs, p.sigs, zs.keys, r.now(), st.vbudget); err == nil {
 					sec = secSecure
 				}
@@ -228,16 +228,17 @@ func (r *Resolver) checkNeg(ctx context.Context, st *reqState, n *negative) (sec
 	if zs.status != secSecure {
 		return zs.status, zs.ede, nil
 	}
-	if !dnssec.EqualNames(zs.zone, signer) {
+	if zs.zone != signer {
 		return secBogus, dns.ExtendedErrorCodeDNSBogus, nil
 	}
-	return r.verifyNegative(st, n, zs)
+	sec, ede := r.verifyNegative(st, n, zs)
+	return sec, ede, nil
 }
 
-func (r *Resolver) verifyNegative(st *reqState, n *negative, zs *zoneSec) (secStatus, uint16, error) {
+func (r *Resolver) verifyNegative(st *reqState, n *negative, zs *zoneSec) (secStatus, uint16) {
 	if n.soa != nil {
 		if _, err := dnssec.VerifyRRset(n.soa.rrs, n.soa.sigs, zs.keys, r.now(), st.vbudget); err != nil {
-			return secBogus, edeFor(err), nil
+			return secBogus, edeFor(err)
 		}
 	}
 	nsecs, nsec3s := r.verifyProofs(st, n.proof, zs)
@@ -252,17 +253,14 @@ func (r *Resolver) verifyNegative(st *reqState, n *negative, zs *zoneSec) (secSt
 		if len(nsecs) > 0 && n.soa != nil && n.scope == 0 && r.now().Before(n.expire) {
 			r.cache.addNSECs(zs.zone, n.soa, secureNSECSets(n.proof))
 		}
-		return secSecure, 0, nil
+		return secSecure, 0
 	case dnssec.ProvenInsecure:
-		return secInsecure, 0, nil
+		return secInsecure, 0
 	}
-	return secBogus, dns.ExtendedErrorCodeNSECMissing, nil
+	return secBogus, dns.ExtendedErrorCodeNSECMissing
 }
 
 func (r *Resolver) zoneSecFor(ctx context.Context, st *reqState, start, owner string) (*zoneSec, error) {
-	if start == "" || !dns.IsSubDomain(start, owner) {
-		start = "."
-	}
 	zs, err := r.zoneSec(ctx, st, start)
 	if err != nil || zs.status != secSecure {
 		return zs, err
@@ -286,7 +284,7 @@ func (r *Resolver) zoneSecFor(ctx context.Context, st *reqState, start, owner st
 
 func (r *Resolver) insecureAncestor(zone string) *zoneSec {
 	for p := dnssec.ParentName(zone); ; p = dnssec.ParentName(p) {
-		if z := r.cache.getKeys(p); z != nil && z.status == secInsecure && dnssec.EqualNames(z.zone, p) {
+		if z := r.cache.getKeys(p); z != nil && z.status == secInsecure && z.zone == p {
 			return z
 		}
 		if p == "." {
@@ -296,7 +294,6 @@ func (r *Resolver) insecureAncestor(zone string) *zoneSec {
 }
 
 func (r *Resolver) zoneSec(ctx context.Context, st *reqState, zone string) (*zoneSec, error) {
-	zone = dns.CanonicalName(zone)
 	if z := r.cache.getKeys(zone); z != nil {
 		return z, nil
 	}
@@ -470,7 +467,7 @@ func (r *Resolver) childSec(ctx context.Context, st *reqState, zone string) (*zo
 		if signer == "" {
 			return bogusZone(zone, dns.ExtendedErrorCodeNSECMissing), nil
 		}
-		if !dnssec.EqualNames(ps.zone, signer) {
+		if ps.zone != signer {
 			return bogusZone(zone, dns.ExtendedErrorCodeDNSBogus), nil
 		}
 		nsecs, nsec3s := r.verifyProofs(st, n.proof, ps)
@@ -513,7 +510,7 @@ func (r *Resolver) childSec(ctx context.Context, st *reqState, zone string) (*zo
 	if signer == "" {
 		return bogusZone(zone, dns.ExtendedErrorCodeRRSIGsMissing), nil
 	}
-	if !dnssec.EqualNames(ps.zone, signer) {
+	if ps.zone != signer {
 		return bogusZone(zone, dns.ExtendedErrorCodeDNSBogus), nil
 	}
 	if sec, ede := ds.status(); sec == secBogus {

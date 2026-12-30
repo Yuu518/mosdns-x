@@ -95,7 +95,7 @@ func (f *fastForward) exchange(ctx context.Context, qCtx *query_context.Context)
 	if !time.Now().Before(deadline) {
 		return nil, context.DeadlineExceeded
 	}
-	if call.err != nil || call.resp == nil {
+	if call.err != nil {
 		return nil, call.err
 	}
 	r := call.resp

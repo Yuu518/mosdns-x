@@ -26,7 +26,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"time"
 
 	"github.com/miekg/dns"
 	"github.com/quic-go/quic-go/http3"
@@ -49,8 +48,6 @@ func NewUpstream(url *url.URL, transport *http3.Transport) *Upstream {
 }
 
 func (u *Upstream) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	qc := *q
 	qc.Id = 0
 	wire, buf, err := pool.PackBuffer(&qc)
@@ -97,6 +94,5 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, e
 }
 
 func (u *Upstream) Close() error {
-	u.transport.CloseIdleConnections()
 	return u.transport.Close()
 }

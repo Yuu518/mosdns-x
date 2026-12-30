@@ -133,7 +133,7 @@ func (p *reverseLookup) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	d := p.lookup(netip.AddrFrom16(addr.As16()))
+	d := p.lookup(addr)
 	w.Write([]byte(d))
 }
 

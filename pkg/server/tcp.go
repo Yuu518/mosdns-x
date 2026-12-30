@@ -105,14 +105,14 @@ func (s *Server) handleConnectionTcp(ctx context.Context, c *TCPConn) {
 	clientAddr := utils.GetAddrFromAddr(c.RemoteAddr())
 	meta := C.NewRequestMeta(clientAddr)
 
+	idleTimeout := s.opts.IdleTimeout
+	if idleTimeout == 0 {
+		idleTimeout = defaultTCPIdleTimeout
+	}
+
 	protocol := C.ProtocolTCP
 	if tlsConn, ok := c.Conn.(*tls.Conn); ok {
-		handshakeTimeout := s.opts.IdleTimeout
-		if handshakeTimeout <= 0 {
-			handshakeTimeout = defaultTCPIdleTimeout
-		}
-
-		handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+		handshakeCtx, cancel := context.WithTimeout(ctx, idleTimeout)
 		defer cancel()
 
 		if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
@@ -125,11 +125,6 @@ func (s *Server) handleConnectionTcp(ctx context.Context, c *TCPConn) {
 	}
 	meta.SetProtocol(protocol)
 	c.meta = meta
-
-	idleTimeout := s.opts.IdleTimeout
-	if idleTimeout <= 0 {
-		idleTimeout = defaultTCPIdleTimeout
-	}
 
 	c.SetReadDeadline(time.Now().Add(min(idleTimeout, tcpFirstReadTimeout)))
 

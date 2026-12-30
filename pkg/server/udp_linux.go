@@ -73,17 +73,15 @@ func (i *ipv6cmc) readFrom(b []byte) (n int, dst net.IP, IfIndex int, src net.Ad
 }
 
 func (i *ipv6cmc) writeTo(b []byte, src net.IP, IfIndex int, dst net.Addr) (n int, err error) {
-	if src != nil {
-		// If src is ipv4, use IP_PKTINFO instead of IPV6_PKTINFO.
-		// Otherwise, sendmsg will raise "invalid argument" error.
-		// No official doc found.
-		if src4 := src.To4(); src4 != nil {
-			cm4 := &ipv4.ControlMessage{
-				Src:     src4,
-				IfIndex: IfIndex,
-			}
-			return i.c4.WriteTo(b, cm4, dst)
+	// If src is ipv4, use IP_PKTINFO instead of IPV6_PKTINFO.
+	// Otherwise, sendmsg will raise "invalid argument" error.
+	// No official doc found.
+	if src4 := src.To4(); src4 != nil {
+		cm4 := &ipv4.ControlMessage{
+			Src:     src4,
+			IfIndex: IfIndex,
 		}
+		return i.c4.WriteTo(b, cm4, dst)
 	}
 	cm6 := &ipv6.ControlMessage{
 		Src:     src,

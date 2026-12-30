@@ -22,7 +22,6 @@ package udp
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math/rand/v2"
 	"net"
 	"strings"
@@ -49,6 +48,7 @@ var bufPool = sync.Pool{
 
 type pendingEntry struct {
 	ch          chan *dns.Msg
+	err         error
 	deadline    time.Time
 	conn        net.Conn
 	question    dns.Question
@@ -69,8 +69,7 @@ type Upstream struct {
 
 	mu         sync.Mutex
 	conn       net.Conn
-	readerOn   bool
-	connecting int32
+	connecting bool
 	connDone   chan struct{}
 
 	pendingMu sync.Mutex
@@ -104,7 +103,6 @@ func (u *Upstream) Close() error {
 	if u.conn != nil {
 		_ = u.conn.Close()
 		u.conn = nil
-		u.readerOn = false
 	}
 	u.mu.Unlock()
 
@@ -118,64 +116,45 @@ func (u *Upstream) Close() error {
 	}
 
 	u.pendingMu.Lock()
-	snapshot := make([]struct {
-		id    uint16
-		entry *pendingEntry
-	}, 0, len(u.pending))
-	for id, entry := range u.pending {
-		snapshot = append(snapshot, struct {
-			id    uint16
-			entry *pendingEntry
-		}{id, entry})
-	}
+	old := u.pending
 	u.pending = make(map[uint16]*pendingEntry)
 	u.pendingMu.Unlock()
 
-	for _, it := range snapshot {
+	for _, entry := range old {
+		entry.err = net.ErrClosed
 		select {
-		case it.entry.ch <- nil:
+		case entry.ch <- nil:
 		default:
 		}
 	}
 	return nil
 }
 
-func (u *Upstream) ensureConn(ctx context.Context) (err error) {
+func (u *Upstream) ensureConn(ctx context.Context) error {
 	for {
 		u.mu.Lock()
 		if atomic.LoadInt32(&u.closed) == 1 {
 			u.mu.Unlock()
 			return errors.New("udp upstream closed")
 		}
-		if u.conn != nil && u.readerOn {
+		if u.conn != nil {
 			u.mu.Unlock()
 			return nil
 		}
-		if atomic.CompareAndSwapInt32(&u.connecting, 0, 1) {
-			u.connDone = make(chan struct{})
-			done := u.connDone
+		if !u.connecting {
+			u.connecting = true
+			done := make(chan struct{})
+			u.connDone = done
 			u.mu.Unlock()
 
 			defer func() {
 				u.mu.Lock()
-				atomic.StoreInt32(&u.connecting, 0)
-				select {
-				case <-done:
-				default:
-					close(done)
-				}
+				u.connecting = false
+				close(done)
 				u.mu.Unlock()
 			}()
 
-			var conn net.Conn
-
-			defer func() {
-				if r := recover(); r != nil {
-					err = fmt.Errorf("dial panic: %v", r)
-				}
-			}()
-
-			conn, err = u.dialFunc(ctx)
+			conn, err := u.dialFunc(ctx)
 			if err != nil {
 				return err
 			}
@@ -187,7 +166,6 @@ func (u *Upstream) ensureConn(ctx context.Context) (err error) {
 				return errors.New("udp upstream closed")
 			}
 			u.conn = conn
-			u.readerOn = true
 			u.mu.Unlock()
 
 			go u.reader(conn)
@@ -205,13 +183,6 @@ func (u *Upstream) ensureConn(ctx context.Context) (err error) {
 }
 
 func (u *Upstream) reader(conn net.Conn) {
-	defer func() {
-		if r := recover(); r != nil {
-			fmt.Printf("udp upstream reader panic: %v\n", r)
-			u.handleConnClosed(conn, fmt.Errorf("reader panic: %v", r))
-		}
-	}()
-
 	b := bufPool.Get().([]byte)
 	defer bufPool.Put(b)
 
@@ -235,12 +206,11 @@ func (u *Upstream) reader(conn net.Conn) {
 	}
 }
 
-func (u *Upstream) handleConnClosed(conn net.Conn, _ error) {
+func (u *Upstream) handleConnClosed(conn net.Conn, err error) {
 	u.mu.Lock()
 	if u.conn == conn {
 		_ = u.conn.Close()
 		u.conn = nil
-		u.readerOn = false
 	}
 	u.mu.Unlock()
 
@@ -255,6 +225,7 @@ func (u *Upstream) handleConnClosed(conn net.Conn, _ error) {
 	u.pendingMu.Unlock()
 
 	for _, entry := range failed {
+		entry.err = err
 		select {
 		case entry.ch <- nil:
 		default:
@@ -267,7 +238,7 @@ func (u *Upstream) handleConnClosed(conn net.Conn, _ error) {
 	}
 }
 
-func (u *Upstream) claimID(q *dns.Msg, conn net.Conn) (uint16, chan *dns.Msg, error) {
+func (u *Upstream) claimID(q *dns.Msg, conn net.Conn) (uint16, *pendingEntry, error) {
 	entry := &pendingEntry{
 		ch:       make(chan *dns.Msg, 2),
 		deadline: time.Now().Add(pendingTTL),
@@ -291,7 +262,7 @@ func (u *Upstream) claimID(q *dns.Msg, conn net.Conn) (uint16, chan *dns.Msg, er
 		case u.wakeup <- struct{}{}:
 		default:
 		}
-		return id, entry.ch, nil
+		return id, entry, nil
 	}
 	return 0, nil, errors.New("no free dns id available")
 }
@@ -347,7 +318,7 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, e
 		return nil, errors.New("udp connection closed")
 	}
 
-	id, respCh, err := u.claimID(q, conn)
+	id, entry, err := u.claimID(q, conn)
 	if err != nil {
 		return nil, err
 	}
@@ -358,20 +329,19 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, e
 		_ = conn.SetWriteDeadline(dl)
 		dlSet = true
 	}
-	cq := q.Copy()
+	cq := *q
 	cq.Id = id
-	_, err = dnsutils.WriteMsgToUDP(conn, cq)
+	_, err = dnsutils.WriteMsgToUDP(conn, &cq)
 	if dlSet {
 		_ = conn.SetWriteDeadline(time.Time{})
 	}
 	u.writeMu.Unlock()
 
 	if err != nil {
-		u.unclaimID(id, respCh)
+		u.unclaimID(id, entry.ch)
 		u.mu.Lock()
 		if u.conn == conn {
 			u.conn = nil
-			u.readerOn = false
 		}
 		u.mu.Unlock()
 		_ = conn.Close()
@@ -379,8 +349,11 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, e
 	}
 
 	select {
-	case resp := <-respCh:
+	case resp := <-entry.ch:
 		if resp == nil {
+			if entry.err != nil {
+				return nil, entry.err
+			}
 			return nil, errors.New("connection closed or read error")
 		}
 		if resp.Truncated {
@@ -397,7 +370,7 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, e
 		resp.Id = origID
 		return resp, nil
 	case <-ctx.Done():
-		u.unclaimID(id, respCh)
+		u.unclaimID(id, entry.ch)
 		return nil, ctx.Err()
 	}
 }

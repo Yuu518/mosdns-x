@@ -160,8 +160,8 @@ func (d *SocksDialer) DialContext(ctx context.Context, network, addr string) (ne
 	var bindAddr SocksAddr
 	switch dialRes[3] {
 	case TypeIPv4:
-		addr := make([]byte, 4)
-		n, err = conn.Read(addr)
+		var addr [4]byte
+		n, err = conn.Read(addr[:])
 		if err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("parse ipv4 bind address failed: %v", err)
@@ -170,12 +170,7 @@ func (d *SocksDialer) DialContext(ctx context.Context, network, addr string) (ne
 			conn.Close()
 			return nil, fmt.Errorf("parse ipv4 bind address failed: bind address too short")
 		}
-		if addr, ok := netip.AddrFromSlice(addr); ok {
-			bindAddr.SetAddr(addr)
-		} else {
-			conn.Close()
-			return nil, fmt.Errorf("parse ipv4 bind address failed: invalid ipv4 address")
-		}
+		bindAddr.SetAddr(netip.AddrFrom4(addr))
 	case TypeFqdn:
 		addrLen := make([]byte, 1)
 		n, err = conn.Read(addrLen)
@@ -199,8 +194,8 @@ func (d *SocksDialer) DialContext(ctx context.Context, network, addr string) (ne
 		}
 		bindAddr.SetFqdn(string(addr))
 	case TypeIPv6:
-		addr := make([]byte, 16)
-		n, err = conn.Read(addr)
+		var addr [16]byte
+		n, err = conn.Read(addr[:])
 		if err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("parse ipv6 bind address failed: %v", err)
@@ -209,12 +204,7 @@ func (d *SocksDialer) DialContext(ctx context.Context, network, addr string) (ne
 			conn.Close()
 			return nil, fmt.Errorf("parse ipv6 bind address failed: bind address too short")
 		}
-		if addr, ok := netip.AddrFromSlice(addr); ok {
-			bindAddr.SetAddr(addr)
-		} else {
-			conn.Close()
-			return nil, fmt.Errorf("parse ipv6 bind address failed: invalid ipv6 address")
-		}
+		bindAddr.SetAddr(netip.AddrFrom16(addr))
 	default:
 		conn.Close()
 		return nil, fmt.Errorf("unsupported bind address type: %v", dialRes[3])
@@ -238,19 +228,9 @@ func (d *SocksDialer) DialContext(ctx context.Context, network, addr string) (ne
 		conn.Close()
 		return nil, err
 	}
-	pc, isPC := c.(net.PacketConn)
-	if !isPC {
-		conn.Close()
-		return nil, fmt.Errorf("not a packet conn")
-	}
-	uc, isUC := pc.(*net.UDPConn)
-	if !isUC {
-		conn.Close()
-		return nil, fmt.Errorf("not a udp conn")
-	}
 	spc := &SocksPacketConn{
 		conn:  conn,
-		inner: uc,
+		inner: c.(*net.UDPConn),
 		cache: make([]byte, 65535),
 	}
 	if !sAddr.addr.IsUnspecified() && sAddr.port != 0 {
@@ -271,10 +251,8 @@ func handleNegotiationMethod(method byte) string {
 		return "IANA assigned method"
 	case method >= 0x80 && method <= 0xfe:
 		return "private method"
-	case method == NoAcceptableMethods:
-		return "no acceptable methods"
 	default:
-		return "unknown method"
+		return "no acceptable methods"
 	}
 }
 

@@ -96,7 +96,7 @@ func (s *Filter) applyFilter(q *dns.Msg) {
 		dnsutils.RemoveEDNS0(q)
 	case len(s.keep) > 0:
 		opt := q.IsEdns0()
-		if opt == nil || len(opt.Option) == 0 {
+		if opt == nil {
 			break
 		}
 		opts := opt.Option[:0]
@@ -108,7 +108,7 @@ func (s *Filter) applyFilter(q *dns.Msg) {
 		opt.Option = opts
 	case len(s.discard) > 0:
 		opt := q.IsEdns0()
-		if opt == nil || len(opt.Option) == 0 {
+		if opt == nil {
 			break
 		}
 		opts := opt.Option[:0]

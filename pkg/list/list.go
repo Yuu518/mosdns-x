@@ -29,7 +29,7 @@ func New[V any]() *List[V] {
 }
 
 func mustBeFreeElem[V any](e *Elem[V]) {
-	if e.prev != nil || e.next != nil || e.list != nil {
+	if e.list != nil {
 		panic("element is in use")
 	}
 }

@@ -22,6 +22,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -34,19 +35,16 @@ import (
 )
 
 type quicCloser struct {
-	closed bool
+	closed atomic.Bool
 	conn   *quic.Conn
 }
 
 func (c *quicCloser) Close() error {
-	if c.closed {
-		return nil
-	}
-	return c.conn.CloseWithError(1, "")
+	return c.close(1)
 }
 
 func (c *quicCloser) close(code quic.ApplicationErrorCode) error {
-	if c.closed {
+	if !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 	return c.conn.CloseWithError(code, "")

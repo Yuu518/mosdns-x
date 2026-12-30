@@ -36,9 +36,6 @@ func PadToMinimum(m *dns.Msg, minLen int) (upgraded, newPadding bool) {
 		if edns0 := GetEDNS0Option(opt, dns.EDNS0PADDING); edns0 != nil { // q is padded.
 			pd := edns0.(*dns.EDNS0_PADDING)
 			paddingLen := minLen - l + len(pd.Padding)
-			if paddingLen < 0 {
-				return false, false
-			}
 			pd.Padding = make([]byte, paddingLen)
 			return false, false
 		}

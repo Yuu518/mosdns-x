@@ -46,11 +46,7 @@ func (d *PlainDialer) DialContext(ctx context.Context, network string, addr stri
 	if network == "tcp" {
 		return conn, nil
 	}
-	uc, isUDPConn := conn.(*net.UDPConn)
-	if !isUDPConn {
-		return nil, fmt.Errorf("not a *net.UDPConn")
-	}
-	return &PlainPacketConn{inner: uc}, nil
+	return &PlainPacketConn{inner: conn.(*net.UDPConn)}, nil
 }
 
 type PlainPacketConn struct {

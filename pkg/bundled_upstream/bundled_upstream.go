@@ -88,10 +88,6 @@ func ExchangeParallel(ctx context.Context, qCtx *query_context.Context, upstream
 				continue
 			}
 
-			if res.r == nil {
-				continue
-			}
-
 			if res.from.Trusted() || res.r.Rcode == dns.RcodeSuccess {
 				return res.r, nil
 			}

@@ -37,8 +37,6 @@ import (
 	H "github.com/pmkol/mosdns-x/pkg/server/http_handler"
 )
 
-const defaultQueryTimeout = time.Second * 5
-
 func (m *Mosdns) startServers(cfg *ServerConfig) error {
 	if len(cfg.Listeners) == 0 {
 		return errors.New("no server listener is configured")
@@ -52,15 +50,10 @@ func (m *Mosdns) startServers(cfg *ServerConfig) error {
 		return fmt.Errorf("cannot find entry %s", cfg.Exec)
 	}
 
-	queryTimeout := defaultQueryTimeout
-	if cfg.Timeout > 0 {
-		queryTimeout = time.Duration(cfg.Timeout) * time.Second
-	}
-
 	dnsHandler, err := D.NewEntryHandler(D.EntryHandlerOpts{
 		Logger:             m.logger,
 		Entry:              entry,
-		QueryTimeout:       queryTimeout,
+		QueryTimeout:       time.Duration(cfg.Timeout) * time.Second,
 		RecursionAvailable: true,
 	})
 	if err != nil {
@@ -82,10 +75,7 @@ func (m *Mosdns) startServerListener(cfg *ServerListenerConfig, dnsHandler D.Han
 
 	m.logger.Info("starting server", zap.String("proto", cfg.Protocol), zap.String("addr", cfg.Addr))
 
-	idleTimeout := time.Duration(0)
-	if cfg.IdleTimeout > 0 {
-		idleTimeout = time.Duration(cfg.IdleTimeout) * time.Second
-	}
+	idleTimeout := time.Duration(cfg.IdleTimeout) * time.Second
 
 	httpHandler, err := H.NewHandler(H.HandlerOpts{
 		DNSHandler:  dnsHandler,
@@ -129,7 +119,9 @@ func (m *Mosdns) startServerListener(cfg *ServerListenerConfig, dnsHandler D.Han
 			}
 			conn, err = config.ListenPacket(ctx, "unixgram", cfg.Addr)
 			if err == nil && !abstract {
-				os.Chmod(cfg.Addr, 0o777)
+				if chmodErr := os.Chmod(cfg.Addr, 0o777); chmodErr != nil {
+					m.logger.Warn("failed to chmod unix socket", zap.String("addr", cfg.Addr), zap.Error(chmodErr))
+				}
 			}
 		} else {
 			conn, err = config.ListenPacket(ctx, "udp", cfg.Addr)
@@ -162,7 +154,9 @@ func (m *Mosdns) startServerListener(cfg *ServerListenerConfig, dnsHandler D.Han
 			}
 			l, err = config.Listen(ctx, "unix", cfg.Addr)
 			if err == nil && !abstract {
-				os.Chmod(cfg.Addr, 0o777)
+				if chmodErr := os.Chmod(cfg.Addr, 0o777); chmodErr != nil {
+					m.logger.Warn("failed to chmod unix socket", zap.String("addr", cfg.Addr), zap.Error(chmodErr))
+				}
 			}
 		} else {
 			l, err = config.Listen(ctx, "tcp", cfg.Addr)

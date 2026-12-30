@@ -21,6 +21,7 @@ package dual_selector
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/miekg/dns"
@@ -46,10 +47,10 @@ const (
 func init() {
 	coremain.RegNewPluginFunc(PluginType, Init, func() interface{} { return new(Args) })
 	coremain.RegNewPersetPluginFunc("_prefer_ipv4", func(bp *coremain.BP) (coremain.Plugin, error) {
-		return &Selector{BP: bp, mode: modePreferIPv4}, nil
+		return &Selector{BP: bp, mode: modePreferIPv4, waitTimeout: defaultWaitTimeout}, nil
 	})
 	coremain.RegNewPersetPluginFunc("_prefer_ipv6", func(bp *coremain.BP) (coremain.Plugin, error) {
-		return &Selector{BP: bp, mode: modePreferIPv6}, nil
+		return &Selector{BP: bp, mode: modePreferIPv6, waitTimeout: defaultWaitTimeout}, nil
 	})
 }
 
@@ -64,13 +65,6 @@ type Selector struct {
 	*coremain.BP
 	mode        int
 	waitTimeout time.Duration
-}
-
-func (s *Selector) getWaitTimeout() time.Duration {
-	if s.waitTimeout <= 0 {
-		return defaultWaitTimeout
-	}
-	return s.waitTimeout
 }
 
 // Exec implements handler.Executable.
@@ -142,7 +136,7 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next e
 	case <-shouldBlock: // Reference indicates we should block this query before the original query finished.
 		block = true
 	case err = <-doneChan: // The original query finished. Waiting for reference.
-		waitTimeoutTimer := pool.GetTimer(s.getWaitTimeout())
+		waitTimeoutTimer := pool.GetTimer(s.waitTimeout)
 		defer pool.ReleaseTimer(waitTimeoutTimer)
 		select {
 		case <-ctx.Done():
@@ -167,22 +161,26 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next e
 }
 
 func Init(bp *coremain.BP, args interface{}) (p coremain.Plugin, err error) {
-	return NewDualSelector(bp, args.(*Args)), nil
+	a := args.(*Args)
+	if a.WaitTimeout < 0 {
+		return nil, fmt.Errorf("invalid wait_timeout %d", a.WaitTimeout)
+	}
+	return NewDualSelector(bp, a), nil
 }
 
 func NewDualSelector(bp *coremain.BP, args *Args) *Selector {
+	wt := defaultWaitTimeout
+	if args.WaitTimeout > 0 {
+		wt = time.Duration(args.WaitTimeout) * time.Millisecond
+	}
 	return &Selector{
 		BP:          bp,
 		mode:        args.Mode,
-		waitTimeout: time.Duration(args.WaitTimeout) * time.Millisecond,
+		waitTimeout: wt,
 	}
 }
 
 func msgAnsHasRR(m *dns.Msg, t uint16) bool {
-	if len(m.Answer) == 0 {
-		return false
-	}
-
 	for _, rr := range m.Answer {
 		if rr.Header().Rrtype == t {
 			return true

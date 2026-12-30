@@ -70,8 +70,8 @@ func (h *Hosts) LookupMsg(m *dns.Msg) *dns.Msg {
 	r := new(dns.Msg)
 	r.SetReply(m)
 	r.RecursionAvailable = true
-	switch {
-	case typ == dns.TypeA && len(ipv4) > 0:
+	switch typ {
+	case dns.TypeA:
 		for _, ip := range ipv4 {
 			rr := &dns.A{
 				Hdr: dns.RR_Header{
@@ -84,7 +84,7 @@ func (h *Hosts) LookupMsg(m *dns.Msg) *dns.Msg {
 			}
 			r.Answer = append(r.Answer, rr)
 		}
-	case typ == dns.TypeAAAA && len(ipv6) > 0:
+	case dns.TypeAAAA:
 		for _, ip := range ipv6 {
 			rr := &dns.AAAA{
 				Hdr: dns.RR_Header{

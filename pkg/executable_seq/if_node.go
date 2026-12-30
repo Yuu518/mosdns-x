@@ -221,10 +221,7 @@ type exprParams struct {
 }
 
 func (e *exprParams) Get(name string) (interface{}, error) {
-	matcher, ok := e.matchers[name]
-	if !ok {
-		return nil, fmt.Errorf("cannot find var %s", name)
-	}
+	matcher := e.matchers[name]
 	res, err := matcher.Match(e.ctx, e.qCtx)
 	if err != nil {
 		return nil, err

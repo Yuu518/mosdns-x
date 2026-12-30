@@ -45,11 +45,15 @@ type nftsetPlugin struct {
 }
 
 func newNftsetPlugin(bp *coremain.BP, args *Args) (*nftsetPlugin, error) {
-	if m := args.Mask4; m <= 0 || m > 32 {
+	if args.Mask4 == 0 {
 		args.Mask4 = 24
+	} else if args.Mask4 < 0 || args.Mask4 > 32 {
+		return nil, fmt.Errorf("invalid mask4 %d", args.Mask4)
 	}
-	if m := args.Mask6; m <= 0 || m > 128 {
+	if args.Mask6 == 0 {
 		args.Mask6 = 32
+	} else if args.Mask6 < 0 || args.Mask6 > 128 {
+		return nil, fmt.Errorf("invalid mask6 %d", args.Mask6)
 	}
 
 	nc, err := nftables.New(nftables.AsLasting())
@@ -141,13 +145,13 @@ func (p *nftsetPlugin) addElems(r *dns.Msg) error {
 		}
 	}
 
-	if p.v4set != nil && len(v4Elems) > 0 {
+	if len(v4Elems) > 0 {
 		if err := p.v4set.AddElems(v4Elems...); err != nil {
 			return fmt.Errorf("failed to add ipv4 elems %s: %w", v4Elems, err)
 		}
 	}
 
-	if p.v6set != nil && len(v6Elems) > 0 {
+	if len(v6Elems) > 0 {
 		if err := p.v6set.AddElems(v6Elems...); err != nil {
 			return fmt.Errorf("failed to add ipv6 elems %s: %w", v6Elems, err)
 		}

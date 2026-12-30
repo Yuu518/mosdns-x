@@ -93,16 +93,10 @@ func (s *SafeClose) Attach(f func(done func(), closeSignal <-chan struct{})) {
 	default:
 		s.wg.Add(1)
 		go func() {
-			f(s.attachDone, s.closeSignal)
+			f(s.wg.Done, s.closeSignal)
 		}()
 	}
 	s.m.Unlock()
-}
-
-func (s *SafeClose) attachDone() {
-	s.m.Lock()
-	defer s.m.Unlock()
-	s.wg.Done()
 }
 
 // Done notifies CloseWait that is done.

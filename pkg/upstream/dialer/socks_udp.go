@@ -75,10 +75,7 @@ func (s *SocksPacketConn) unpack(b []byte) ([]byte, net.Addr, error) {
 		if len(b) < 10 {
 			return nil, nil, fmt.Errorf("ipv4 address incomplete")
 		}
-		addr, ok := netip.AddrFromSlice(b[4:8])
-		if !ok {
-			return nil, nil, fmt.Errorf("invalid ipv4 address")
-		}
+		addr := netip.AddrFrom4([4]byte(b[4:8]))
 		port := binary.BigEndian.Uint16(b[8:10])
 		return b[10:], net.UDPAddrFromAddrPort(netip.AddrPortFrom(addr, port)), nil
 	case TypeFqdn:
@@ -97,14 +94,11 @@ func (s *SocksPacketConn) unpack(b []byte) ([]byte, net.Addr, error) {
 		if len(b) < 22 {
 			return nil, nil, fmt.Errorf("ipv6 address incomplete")
 		}
-		addr, ok := netip.AddrFromSlice(s.cache[4:20])
-		if !ok {
-			return nil, nil, fmt.Errorf("invalid ipv6 address")
-		}
-		port := binary.BigEndian.Uint16(s.cache[20:22])
+		addr := netip.AddrFrom16([16]byte(b[4:20]))
+		port := binary.BigEndian.Uint16(b[20:22])
 		return b[22:], net.UDPAddrFromAddrPort(netip.AddrPortFrom(addr, port)), nil
 	default:
-		return nil, nil, fmt.Errorf("invalid address type: %v", s.cache[3])
+		return nil, nil, fmt.Errorf("invalid address type: %v", b[3])
 	}
 }
 

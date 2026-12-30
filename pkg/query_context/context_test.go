@@ -9,6 +9,7 @@ import (
 
 func TestCopyQuery(t *testing.T) {
 	q := new(dns.Msg).SetQuestion("example.org.", dns.TypeA)
+	q.SetEdns0(1232, false)
 	src := NewContext(q, NewRequestMeta(netip.MustParseAddr("192.0.2.1")))
 	src.AddMark(42)
 	src.SetResponse(new(dns.Msg).SetReply(q))
@@ -16,8 +17,11 @@ func TestCopyQuery(t *testing.T) {
 	if dst.R() != nil || dst.HasMark(42) {
 		t.Fatal("copied reply or marks")
 	}
-	if dst.Id() != src.Id() || dst.StartTime() != src.StartTime() || dst.ReqMeta() != src.ReqMeta() || dst.OriginalQuery() != src.OriginalQuery() {
+	if dst.Id() != src.Id() || dst.StartTime() != src.StartTime() || dst.ReqMeta() != src.ReqMeta() || dst.OrigEDNS0() != src.OrigEDNS0() || dst.OrigPadding() != src.OrigPadding() {
 		t.Fatal("lost query metadata")
+	}
+	if !src.OrigEDNS0() || src.OrigPadding() {
+		t.Fatal("unexpected original edns flags")
 	}
 	dst.Q().Question[0].Name = "changed.example."
 	if q.Question[0].Name != "example.org." {

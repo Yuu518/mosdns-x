@@ -783,7 +783,7 @@ func (r *Resolver) maybePrefetch(res *lookupResult, name string, qtype uint16, e
 	due := false
 	if res.neg != nil {
 		due = !now.Before(res.neg.prefetch)
-	} else if len(res.sets) > 0 {
+	} else {
 		due = !now.Before(res.sets[0].prefetch)
 	}
 	if due {

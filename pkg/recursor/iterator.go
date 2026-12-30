@@ -79,7 +79,7 @@ func (r *Resolver) resolveChain(ctx context.Context, st *reqState, name string, 
 			switch {
 			case s.rtype == qtype:
 				final = true
-			case s.rtype == dns.TypeCNAME && len(s.rrs) > 0:
+			case s.rtype == dns.TypeCNAME:
 				next = dns.CanonicalName(s.rrs[0].(*dns.CNAME).Target)
 			}
 		}
@@ -180,7 +180,7 @@ func (r *Resolver) belowNXDomain(name string, qtype uint16) *negative {
 	for p := name; p != "."; {
 		p = dnssec.ParentName(p)
 		n := r.cache.getNX(p)
-		if n == nil || n.rcode != dns.RcodeNameError {
+		if n == nil {
 			continue
 		}
 		if sec, _ := n.status(); sec == secSecure {
@@ -333,7 +333,7 @@ func (r *Resolver) iterate(ctx context.Context, st *reqState, name string, qtype
 				known = zone
 				continue
 			}
-			if !full && minimize && !errors.Is(err, errOverloaded) && !errors.Is(err, errBudget) && ctx.Err() == nil {
+			if !full && !errors.Is(err, errOverloaded) && !errors.Is(err, errBudget) && ctx.Err() == nil {
 				minimize = false
 				continue
 			}
@@ -346,9 +346,6 @@ func (r *Resolver) iterate(ctx context.Context, st *reqState, name string, qtype
 				return nil, errReferrals
 			}
 			ns = r.storeReferral(sr, zone)
-			if ns == nil {
-				return nil, fmt.Errorf("%w: referral to %s from %s", errMalformed, sr.child, sr.from)
-			}
 			zone = sr.child
 			known = sr.child
 			if r.opts.PrefetchKey && st.validate && r.cache.getSet(zone, dns.TypeDS, trustAnswer) != nil {
@@ -694,7 +691,7 @@ func (r *Resolver) query(ctx context.Context, st *reqState, zone string, ns *rrs
 		}
 		return sr, nil
 	}
-	if sp.attempts == 0 && len(sp.tried) == 0 {
+	if len(sp.tried) == 0 {
 		return nil, fmt.Errorf("%w for zone %s", errNoAddrs, zone)
 	}
 	return nil, sp.lastErr
@@ -827,7 +824,13 @@ func (r *Resolver) tryPair(ctx context.Context, st *reqShared, sp *step, first, 
 	pair.done.Add(1)
 	timer := time.AfterFunc(delay, func() {
 		defer pair.done.Done()
-		defer r.recoverPanic(nil)
+		var panicErr error
+		defer func() {
+			if panicErr != nil {
+				finish(second, nil, panicErr)
+			}
+		}()
+		defer r.recoverPanic(&panicErr)
 		select {
 		case r.hedgeSem <- struct{}{}:
 			defer func() { <-r.hedgeSem }()
@@ -859,7 +862,7 @@ func (r *Resolver) tryPair(ctx context.Context, st *reqShared, sp *step, first, 
 func (r *Resolver) acceptServer(ctx context.Context, sp *step, a netip.Addr, sr *serverResponse, err error) (*serverResponse, error) {
 	if err != nil {
 		sp.lastErr = err
-		if errors.Is(err, errOverloaded) || errors.Is(err, errBudget) || ctx.Err() != nil {
+		if errors.Is(err, errOverloaded) || errors.Is(err, errBudget) || errors.Is(err, errInternal) || ctx.Err() != nil {
 			return nil, err
 		}
 		if errors.Is(err, errTimeout) {
@@ -915,10 +918,8 @@ func (r *Resolver) buildQuery(qn string, qt uint16, useEDNS, useECS bool, ecs *d
 		if r.dnssecEnabled() {
 			opt.SetDo()
 		}
-		if useECS && ecs != nil {
-			c := *ecs
-			c.SourceScope = 0
-			opt.Option = append(opt.Option, &c)
+		if useECS {
+			opt.Option = append(opt.Option, ecs)
 		}
 		q.Extra = []dns.RR{opt}
 	}
@@ -933,8 +934,7 @@ func ednsRejected(m *dns.Msg) bool {
 	return false
 }
 
-func (r *Resolver) send(ctx context.Context, st *reqShared, sp *step, addr netip.Addr) (response *serverResponse, err error) {
-	defer r.recoverPanic(&err)
+func (r *Resolver) send(ctx context.Context, st *reqShared, sp *step, addr netip.Addr) (*serverResponse, error) {
 	useEDNS := !r.infra.noEDNS(addr, sp.zone)
 	useECS := useEDNS && sp.ecs != nil && !r.infra.noECS(addr, sp.zone)
 	fellBack := false
@@ -1261,9 +1261,6 @@ func (r *Resolver) storeReferral(sr *serverResponse, zone string) *rrset {
 	m := sr.msg
 	sets := group(m.Ns)
 	ns := findSet(sets, sr.child, dns.TypeNS)
-	if ns == nil {
-		return nil
-	}
 	r.finishSet(ns, zone, sr.from, trustAuthority, maxCacheTTL)
 	r.cache.putSet(ns)
 	r.cache.putParent(ns)
@@ -1342,10 +1339,7 @@ func (r *Resolver) answerSets(sr *serverResponse, zone, qn string, qt uint16) []
 	if d == nil {
 		return nil
 	}
-	ds := findSet(sets, dns.CanonicalName(d.Hdr.Name), dns.TypeDNAME)
-	if ds == nil {
-		return nil
-	}
+	ds := findSet(sets, d.Hdr.Name, dns.TypeDNAME)
 	ds.rrs = ds.rrs[:1]
 	finish(ds)
 	target := synthesizeDNAME(qn, ds.rrs[0].(*dns.DNAME))

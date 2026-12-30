@@ -78,7 +78,7 @@ func newNetExchanger(d D.Dialer, logger *zap.Logger) *netExchanger {
 }
 
 func matchResponse(q, r *dns.Msg) bool {
-	if r.Id != q.Id || !r.Response || len(r.Question) != 1 || len(q.Question) != 1 {
+	if r.Id != q.Id || !r.Response || len(r.Question) != 1 {
 		return false
 	}
 	a, b := q.Question[0], r.Question[0]
@@ -211,7 +211,7 @@ func probeAuthority(ctx context.Context, ex exchanger, addr netip.Addr, zone str
 	if err != nil {
 		return err
 	}
-	if resp == nil || !matchResponse(q, resp) || resp.Opcode != dns.OpcodeQuery || resp.Rcode != dns.RcodeSuccess || !resp.Authoritative || resp.Truncated {
+	if !matchResponse(q, resp) || resp.Opcode != dns.OpcodeQuery || resp.Rcode != dns.RcodeSuccess || !resp.Authoritative || resp.Truncated {
 		return errMismatch
 	}
 	for _, rr := range resp.Answer {

@@ -226,8 +226,9 @@ func (f *fastForward) exec(ctx context.Context, qCtx *query_context.Context) (er
 
 func (f *fastForward) Close() error {
 	f.closePending()
+	var errs []error
 	for _, u := range f.upstreamsCloser {
-		u.Close()
+		errs = append(errs, u.Close())
 	}
-	return nil
+	return errors.Join(errs...)
 }

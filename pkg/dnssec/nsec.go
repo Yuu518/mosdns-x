@@ -111,14 +111,11 @@ func ProveNXDomain(name string, nsecs []*dns.NSEC, nsec3s []*dns.NSEC3) Proof {
 	}
 	if len(nsec3s) > 0 {
 		s := newNSEC3Set(nsec3s)
-		if s == nil {
-			return NotProven
-		}
 		if s.insecure {
 			return ProvenInsecure
 		}
 		ce, _, ncRR, ok := s.closestEncloser(name)
-		if !ok || ce == name {
+		if !ok {
 			return NotProven
 		}
 		h, ok := s.hash(wildcardOf(ce))
@@ -156,9 +153,6 @@ func ProveNoData(name string, qtype uint16, nsecs []*dns.NSEC, nsec3s []*dns.NSE
 	}
 	if len(nsec3s) > 0 {
 		s := newNSEC3Set(nsec3s)
-		if s == nil {
-			return NotProven
-		}
 		if s.insecure {
 			return ProvenInsecure
 		}
@@ -203,16 +197,13 @@ func ProveWildcard(name string, sigLabels uint8, nsecs []*dns.NSEC, nsec3s []*dn
 	}
 	if len(nsec3s) > 0 {
 		s := newNSEC3Set(nsec3s)
-		if s == nil {
-			return NotProven
-		}
 		if s.insecure {
 			return ProvenInsecure
 		}
-		idx := dns.Split(name)
-		ce := name[idx[len(idx)-int(sigLabels)]:]
-		if sigLabels == 0 {
-			ce = "."
+		ce := "."
+		if sigLabels > 0 {
+			idx := dns.Split(name)
+			ce = name[idx[len(idx)-int(sigLabels)]:]
 		}
 		nc := NextCloser(name, ce)
 		h, ok := s.hash(nc)
@@ -271,9 +262,6 @@ func ProveNoDS(name string, nsecs []*dns.NSEC, nsec3s []*dns.NSEC3) (p Proof, de
 	}
 	if len(nsec3s) > 0 {
 		s := newNSEC3Set(nsec3s)
-		if s == nil {
-			return NotProven, false
-		}
 		if s.insecure {
 			return ProvenInsecure, true
 		}

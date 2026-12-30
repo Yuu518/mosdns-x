@@ -9,13 +9,13 @@ func (r *Resolver) cachedIntermediate(zone, name string) bool {
 	}
 	var sec secStatus
 	if n := res.neg; n != nil {
-		if n.zone != zone || n.rcode != dns.RcodeSuccess || n.soa == nil || n.soa.name != zone || n.scope != 0 {
+		if n.zone != zone || n.rcode != dns.RcodeSuccess || n.soa.name != zone {
 			return false
 		}
 		sec, _ = n.status()
 	} else {
 		s := res.sets[0]
-		if s.zone != zone || s.rtype != dns.TypeA || s.scope != 0 {
+		if s.zone != zone || s.rtype != dns.TypeA {
 			return false
 		}
 		sec, _ = s.status()
@@ -60,9 +60,9 @@ func (r *Resolver) storeIntermediates(st *reqState) {
 					continue
 				}
 				if res.neg != nil {
-					sec, _, _ = r.verifyNegative(st, res.neg, z)
+					sec, _ = r.verifyNegative(st, res.neg, z)
 				} else {
-					sec, _, _ = r.verifySet(st, res.sets[0], z)
+					sec, _ = r.verifySet(st, res.sets[0], z)
 				}
 			}
 			if sec != secSecure && sec != secInsecure {
@@ -85,10 +85,10 @@ func (r *Resolver) insertIntermediate(name string, res *lookupResult) {
 		return
 	}
 	if n := res.neg; n != nil {
-		if n.scope == 0 && r.now().Before(n.expire) {
+		if r.now().Before(n.expire) {
 			r.cache.putNeg(n)
 		}
-	} else if s := res.sets[0]; s.scope == 0 && r.now().Before(s.expire) {
+	} else if s := res.sets[0]; r.now().Before(s.expire) {
 		r.cache.putSet(s)
 	}
 }

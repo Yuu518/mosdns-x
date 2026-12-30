@@ -22,7 +22,7 @@ func TestUnclaimReusedID(t *testing.T) {
 	r.Truncated = true
 	u.deliver(r)
 	select {
-	case got := <-first:
+	case got := <-first.ch:
 		if got != r {
 			t.Fatal("unexpected first response")
 		}
@@ -32,7 +32,7 @@ func TestUnclaimReusedID(t *testing.T) {
 
 	second := make(chan *dns.Msg, 1)
 	u.pending[id] = &pendingEntry{ch: second}
-	u.unclaimID(id, first)
+	u.unclaimID(id, first.ch)
 	reply := new(dns.Msg).SetReply(q)
 	u.deliver(reply)
 	select {
@@ -74,5 +74,31 @@ func TestExchangeCanceled(t *testing.T) {
 	defer u.pendingMu.Unlock()
 	if len(u.pending) != 0 {
 		t.Fatal("ID still pending after cancellation")
+	}
+}
+
+func TestExchangePropagatesReadError(t *testing.T) {
+	client, server := net.Pipe()
+	u, err := NewUDPUpstream(func(context.Context) (net.Conn, error) {
+		return client, nil
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+
+	go func() {
+		_, _ = server.Read(make([]byte, dns.MinMsgSize))
+		_ = server.Close()
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err = u.ExchangeContext(ctx, new(dns.Msg).SetQuestion("example.com.", dns.TypeA))
+	if err == nil {
+		t.Fatal("expected read error")
+	}
+	if err.Error() == "connection closed or read error" {
+		t.Fatalf("expected underlying read error, got generic %v", err)
 	}
 }
