@@ -5,15 +5,53 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/pmkol/mosdns-x/pkg/dnsutils"
 )
+
+func TestExchangeDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer server.Close()
+		u, err := NewUDPUpstream(func(context.Context) (net.Conn, error) {
+			return client, nil
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer u.Close()
+		go func() {
+			q, _, err := dnsutils.ReadMsgFromUDP(server, dns.MinMsgSize)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			time.Sleep(11 * time.Second)
+			dnsutils.WriteMsgToUDP(server, new(dns.Msg).SetReply(q))
+		}()
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+		if r, err := u.ExchangeContext(ctx, q); err != nil || r.Id != q.Id {
+			t.Fatalf("unexpected response %v, err=%v", r, err)
+		}
+		go dnsutils.ReadMsgFromUDP(server, dns.MinMsgSize)
+		start := time.Now()
+		_, err = u.ExchangeContext(t.Context(), q)
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != pendingTTL {
+			t.Fatalf("unexpected default timeout after %v: %v", time.Since(start), err)
+		}
+	})
+}
 
 func TestUnclaimReusedID(t *testing.T) {
 	u := &Upstream{pending: make(map[uint16]*pendingEntry)}
 	q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
-	id, first, err := u.claimID(q, nil)
+	id, first, err := u.claimID(q, nil, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1243,6 +1243,9 @@ func (r *Resolver) finishSet(s *rrset, zone string, from netip.Addr, trust trust
 	if e, ok := sigExpiry(s.sigs, now); ok && e.Before(s.expire) {
 		s.expire = e
 	}
+	for _, p := range s.proof {
+		s.expire = minTime(s.expire, p.expire)
+	}
 	s.prefetch = prefetchAt(now, s.expire)
 }
 
@@ -1314,30 +1317,27 @@ func (r *Resolver) answerSets(sr *serverResponse, zone, qn string, qt uint16) []
 		s.ecsOK = ecsOK
 		s.scope = sr.scope
 	}
-	if s := findSet(sets, qn, qt); s != nil {
-		for _, sig := range s.sigs {
-			if int(sig.Labels) < dns.CountLabel(qn) {
-				s.proof = r.proofSets(group(m.Ns), zone, sr.from)
-				break
-			}
-		}
-		finish(s)
-		return []*rrset{s}
-	}
-	d := dnameFor(m, zone, qn)
-	if s := findSet(sets, qn, dns.TypeCNAME); s != nil && d == nil {
-		s.rrs = s.rrs[:1]
-		for _, sig := range s.sigs {
-			if int(sig.Labels) < dns.CountLabel(qn) {
-				s.proof = r.proofSets(group(m.Ns), zone, sr.from)
-				break
-			}
-		}
-		finish(s)
-		return []*rrset{s}
+	s := findSet(sets, qn, qt)
+	var d *dns.DNAME
+	if s == nil || qt == dns.TypeCNAME {
+		d = dnameFor(m, zone, qn)
 	}
 	if d == nil {
-		return nil
+		if s == nil {
+			s = findSet(sets, qn, dns.TypeCNAME)
+			if s == nil {
+				return nil
+			}
+			s.rrs = s.rrs[:1]
+		}
+		for _, sig := range s.sigs {
+			if int(sig.Labels) < dns.CountLabel(qn) {
+				s.proof = r.proofSets(group(m.Ns), zone, sr.from)
+				break
+			}
+		}
+		finish(s)
+		return []*rrset{s}
 	}
 	ds := findSet(sets, d.Hdr.Name, dns.TypeDNAME)
 	ds.rrs = ds.rrs[:1]

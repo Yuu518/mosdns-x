@@ -29,7 +29,7 @@ import (
 const data = `
 $TTL 3600
 example.com.  IN  A     192.0.2.1
-1.example.com.  IN  AAAA     2001:db8:10::1
+1.Example.com.  IN  AAAA     2001:db8:10::1
 `
 
 func TestReplyIsolatesRecords(t *testing.T) {
@@ -78,7 +78,7 @@ func TestMatcher(t *testing.T) {
 	}
 
 	q = new(dns.Msg)
-	q.SetQuestion("1.example.com.", dns.TypeAAAA)
+	q.SetQuestion("1.example.COM.", dns.TypeAAAA)
 	r = m.Reply(q)
 	if r == nil {
 		t.Fatal("search failed")

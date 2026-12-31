@@ -71,6 +71,7 @@ type DataProvider struct {
 	autoReload bool
 
 	lm        sync.Mutex
+	revision  uint64
 	listeners map[DataListener]struct{}
 
 	sc *safe_close.SafeClose
@@ -112,16 +113,24 @@ func (ds *DataProvider) Close() {
 // LoadAndAddListener loads the DataListener, returns any error that occurs, and
 // add this DataListener to this DataProvider.
 func (ds *DataProvider) LoadAndAddListener(l DataListener) error {
-	b, err := ds.GetData()
-	if err != nil {
-		return err
-	}
-
-	if err := l.Update(b); err != nil {
-		return err
-	}
-
 	ds.lm.Lock()
+	for {
+		revision := ds.revision
+		ds.lm.Unlock()
+
+		b, err := ds.GetData()
+		if err != nil {
+			return err
+		}
+		if err := l.Update(b); err != nil {
+			return err
+		}
+
+		ds.lm.Lock()
+		if revision == ds.revision {
+			break
+		}
+	}
 	if ds.listeners == nil {
 		ds.listeners = make(map[DataListener]struct{})
 	}
@@ -143,6 +152,7 @@ func (ds *DataProvider) GetData() ([]byte, error) {
 // pushData notify the notifier and trigger all listeners.
 func (ds *DataProvider) pushData(newData []byte) {
 	ds.lm.Lock()
+	ds.revision++
 	ls := make([]DataListener, 0, len(ds.listeners))
 	for listener := range ds.listeners {
 		ls = append(ls, listener)

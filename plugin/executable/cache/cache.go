@@ -72,12 +72,17 @@ type Args struct {
 	WhenHit           string `yaml:"when_hit"`
 }
 
+type cacheBackend interface {
+	cache.Backend
+	Delete(key string)
+}
+
 type cachePlugin struct {
 	*coremain.BP
 	args *Args
 
 	whenHit executable_seq.Executable
-	backend cache.Backend
+	backend cacheBackend
 
 	lazyMu      sync.Mutex
 	lazyUpdates map[string]struct{}
@@ -93,7 +98,7 @@ func Init(bp *coremain.BP, args interface{}) (p coremain.Plugin, err error) {
 }
 
 func newCachePlugin(bp *coremain.BP, args *Args) (*cachePlugin, error) {
-	var c cache.Backend
+	var c cacheBackend
 	if len(args.Redis) != 0 {
 		opt, err := redis.ParseURL(args.Redis)
 		if err != nil {
@@ -313,6 +318,7 @@ func (c *cachePlugin) doLazyUpdate(msgKey string, qCtx *query_context.Context, n
 	c.lazyUpdates[msgKey] = struct{}{}
 	c.lazyMu.Unlock()
 
+	started := time.Now()
 	lazyQCtx := qCtx.Copy()
 	go func() {
 		defer func() {
@@ -334,6 +340,13 @@ func (c *cachePlugin) doLazyUpdate(msgKey string, qCtx *query_context.Context, n
 			return
 		}
 
+		if r := lazyQCtx.R(); r != nil && r.Rcode == dns.RcodeNameError && !r.Truncated {
+			_, stored, expires := c.backend.Get(msgKey)
+			if !stored.After(started) && time.Now().Before(expires) {
+				c.backend.Delete(msgKey)
+			}
+			return
+		}
 		c.storeResponse(msgKey, lazyQCtx)
 		c.L().Debug("lazy cache updated", lazyQCtx.InfoField())
 	}()
@@ -349,7 +362,7 @@ func (c *cachePlugin) storeResponse(key string, qCtx *query_context.Context) {
 
 // tryStoreMsg tries to store r to cache. If r should be cached.
 func (c *cachePlugin) tryStoreMsg(key string, r *dns.Msg) error {
-	if r.Rcode != dns.RcodeSuccess || r.Truncated != false {
+	if r.Rcode != dns.RcodeSuccess || r.Truncated {
 		return nil
 	}
 

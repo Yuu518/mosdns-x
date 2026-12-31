@@ -134,7 +134,8 @@ func (m *FullMatcher[T]) Len() int {
 }
 
 type KeywordMatcher[T any] struct {
-	kws map[string]T
+	kws   map[string]T
+	order []string
 }
 
 func NewKeywordMatcher[T any]() *KeywordMatcher[T] {
@@ -145,6 +146,9 @@ func NewKeywordMatcher[T any]() *KeywordMatcher[T] {
 
 func (m *KeywordMatcher[T]) Add(keyword string, v T) error {
 	keyword = NormalizeDomain(keyword) // fqdn-insensitive and case-insensitive
+	if _, ok := m.kws[keyword]; !ok {
+		m.order = append(m.order, keyword)
+	}
 	m.kws[keyword] = v
 	return nil
 }
@@ -154,9 +158,9 @@ func (m *KeywordMatcher[T]) Match(s string) (v T, ok bool) {
 }
 
 func (m *KeywordMatcher[T]) matchNormalized(s string) (v T, ok bool) {
-	for k, v := range m.kws {
+	for _, k := range m.order {
 		if strings.Contains(s, k) {
-			return v, true
+			return m.kws[k], true
 		}
 	}
 	return v, false
@@ -169,7 +173,8 @@ func (m *KeywordMatcher[T]) Len() int {
 // RegexMatcher contains regexp rules.
 // Note: the regexp rule is expect to match a lower-case non fqdn.
 type RegexMatcher[T any] struct {
-	regs map[string]*regElem[T]
+	regs  map[string]*regElem[T]
+	order []*regElem[T]
 }
 
 type regElem[T any] struct {
@@ -188,13 +193,11 @@ func (m *RegexMatcher[T]) Add(expr string, v T) error {
 		if err != nil {
 			return err
 		}
-		m.regs[expr] = &regElem[T]{
-			reg: reg,
-			v:   v,
-		}
-	} else {
-		e.v = v
+		e = &regElem[T]{reg: reg}
+		m.regs[expr] = e
+		m.order = append(m.order, e)
 	}
+	e.v = v
 	return nil
 }
 
@@ -203,7 +206,7 @@ func (m *RegexMatcher[T]) Match(s string) (v T, ok bool) {
 }
 
 func (m *RegexMatcher[T]) matchNormalized(s string) (v T, ok bool) {
-	for _, e := range m.regs {
+	for _, e := range m.order {
 		if e.reg.MatchString(s) {
 			return e.v, true
 		}

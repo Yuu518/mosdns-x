@@ -54,7 +54,7 @@ func (m *Matcher) Load(r io.Reader) error {
 		}
 		h := rr.Header()
 		q := dns.Question{
-			Name:   h.Name,
+			Name:   dns.CanonicalName(h.Name),
 			Qtype:  h.Rrtype,
 			Qclass: h.Class,
 		}
@@ -64,6 +64,7 @@ func (m *Matcher) Load(r io.Reader) error {
 }
 
 func (m *Matcher) Search(q dns.Question) []dns.RR {
+	q.Name = dns.CanonicalName(q.Name)
 	return m.m[q]
 }
 

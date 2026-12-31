@@ -57,14 +57,15 @@ func BuildExecutableLogicTree(
 			if err != nil {
 				return nil, fmt.Errorf("invalid cmd at #%d: %w", i, err)
 			}
-
+			if n == nil {
+				continue
+			}
 			if rootNode == nil {
 				rootNode = n
-			}
-			if tailNode != nil {
+			} else {
 				tailNode.LinkNext(n)
 			}
-			tailNode = n
+			tailNode = LastNode(n)
 		}
 		return rootNode, nil
 

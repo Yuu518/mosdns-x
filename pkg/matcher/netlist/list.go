@@ -59,12 +59,11 @@ func mustValid(l []netip.Prefix) {
 // This modified the list. Caller must call List.Sort() before calling List.Contains()
 func (list *List) Append(newNet ...netip.Prefix) {
 	for i, n := range newNet {
-		addr := to6(n.Addr())
-		bits := n.Bits()
-		if n.Addr().Is4() {
-			bits += 96
+		n = n.Masked()
+		if n.Addr().Is4In6() {
+			n = netip.PrefixFrom(n.Addr().Unmap(), n.Bits()-96)
 		}
-		newNet[i] = netip.PrefixFrom(addr, bits).Masked()
+		newNet[i] = n
 	}
 	mustValid(newNet)
 	list.e = append(list.e, newNet...)
@@ -129,7 +128,7 @@ func (list *List) Contains(addr netip.Addr) (bool, error) {
 		return false, ErrInvalidAddr
 	}
 
-	addr = to6(addr)
+	addr = addr.Unmap()
 
 	i, j := 0, len(list.e)
 	for i < j {
@@ -146,11 +145,4 @@ func (list *List) Contains(addr netip.Addr) (bool, error) {
 	}
 
 	return list.e[i-1].Contains(addr), nil
-}
-
-func to6(addr netip.Addr) netip.Addr {
-	if addr.Is6() {
-		return addr
-	}
-	return netip.AddrFrom16(addr.As16())
 }

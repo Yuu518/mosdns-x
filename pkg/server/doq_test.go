@@ -43,7 +43,8 @@ func TestDoQStreamCancellation(t *testing.T) {
 	}
 	h := &blockingHandler{started: make(chan context.Context, 2), release: make(chan struct{})}
 	core, logs := observer.New(zap.WarnLevel)
-	s := NewServer(ServerOpts{DNSHandler: h, Logger: zap.New(core)})
+	const idleTimeout = 250 * time.Millisecond
+	s := NewServer(ServerOpts{DNSHandler: h, Logger: zap.New(core), IdleTimeout: idleTimeout})
 	done := make(chan error, 1)
 	go func() { done <- s.ServeQUIC(l) }()
 	defer func() {
@@ -93,8 +94,10 @@ func TestDoQStreamCancellation(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("client cancellation did not reach the handler")
 	}
-	if secondCtx.Err() != nil {
+	select {
+	case <-secondCtx.Done():
 		t.Fatal("sibling stream was canceled")
+	case <-time.After(2 * idleTimeout):
 	}
 	close(h.release)
 	r, _, err := dnsutils.ReadMsgFromTCP(second)

@@ -256,3 +256,21 @@ func Test_RegexMatcher(t *testing.T) {
 	expr = "*"
 	add(expr, nil, true)
 }
+
+func TestOverlappingRules(t *testing.T) {
+	for _, typ := range []string{MatcherKeyword, MatcherRegexp} {
+		t.Run(typ, func(t *testing.T) {
+			m := NewMixMatcher[int]()
+			for i, pattern := range []string{"exam", "example", "exam"} {
+				if err := m.Add(typ+":"+pattern, i); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertInt(t, 2, m.Len())
+			assert := assertFunc[int](t, m)
+			for range 100 {
+				assert("WWW.Example.com.", true, 2)
+			}
+		})
+	}
+}

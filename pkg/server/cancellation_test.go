@@ -173,3 +173,35 @@ func TestTCPClientCancellation(t *testing.T) {
 		}
 	})
 }
+
+func TestTCPIdleTimeoutAfterLastResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &blockingHandler{started: make(chan context.Context), release: make(chan struct{})}
+		s := NewServer(ServerOpts{DNSHandler: h, IdleTimeout: time.Second})
+		server, client := net.Pipe()
+		defer client.Close()
+		go s.handleConnectionTcp(t.Context(), &TCPConn{Conn: server, handler: h})
+		var ctx context.Context
+		for range 2 {
+			q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+			if _, err := dnsutils.WriteMsgToTCP(client, q); err != nil {
+				t.Fatal(err)
+			}
+			ctx = <-h.started
+		}
+		for range 2 {
+			time.Sleep(2 * time.Second)
+			if ctx.Err() != nil {
+				t.Fatal("idle timeout canceled an active query")
+			}
+			h.release <- struct{}{}
+			if _, _, err := dnsutils.ReadMsgFromTCP(client); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(2 * time.Second)
+		if ctx.Err() == nil {
+			t.Fatal("idle connection stayed open")
+		}
+	})
+}

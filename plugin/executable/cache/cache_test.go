@@ -134,6 +134,60 @@ func TestLazyUpdateDownstreamError(t *testing.T) {
 	})
 }
 
+func TestLazyUpdateRcode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestCache(t, 60)
+		c.args.CompressResp = true
+		q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+		r := new(dns.Msg).SetReply(q)
+		r.Answer = []dns.RR{&dns.A{
+			Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 1},
+			A:   net.IPv4(192, 0, 2, 1),
+		}}
+		refresh := func(reply *dns.Msg) (*dns.Msg, bool) {
+			t.Helper()
+			if err := c.tryStoreMsg("key", r); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Second)
+			c.doLazyUpdate("key", query_context.NewContext(q, nil), executable_seq.WrapExecutable(&executable_seq.DummyExecutable{WantR: reply}))
+			synctest.Wait()
+			got, lazy, err := c.lookupCache("key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got, lazy
+		}
+		if got, lazy := refresh(new(dns.Msg).SetRcode(q, dns.RcodeServerFailure)); !lazy || got == nil || len(got.Answer) != 1 {
+			t.Fatalf("lost stale answer on SERVFAIL: %v", got)
+		}
+		nx := dnsutils.GenEmptyReply(q, dns.RcodeNameError)
+		nx.Truncated = true
+		if got, lazy := refresh(nx); !lazy || got == nil || len(got.Answer) != 1 {
+			t.Fatalf("lost stale answer on truncated response: %v", got)
+		}
+		nx.Truncated = false
+		if got, _ := refresh(nx); got != nil || c.backend.Len() != 0 {
+			t.Errorf("expected cache miss after NXDOMAIN: %v", got)
+		}
+		if err := c.tryStoreMsg("key", r); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(59 * time.Second)
+		c.doLazyUpdate("key", query_context.NewContext(q, nil), executable_seq.WrapExecutable(&executable_seq.DummyExecutable{WantR: nx, WantSleep: 2 * time.Second}))
+		time.Sleep(time.Second)
+		r.Answer[0].Header().Ttl = 30
+		if err := c.tryStoreMsg("key", r); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got, lazy, err := c.lookupCache("key"); err != nil || lazy || got == nil || len(got.Answer) != 1 {
+			t.Fatalf("late NXDOMAIN replaced a new address: %v, %v", got, err)
+		}
+	})
+}
+
 type blockedUpdate struct {
 	executable_seq.NodeLinker
 	calls   atomic.Int32

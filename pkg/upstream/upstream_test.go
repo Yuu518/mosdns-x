@@ -30,9 +30,82 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go"
 
+	"github.com/pmkol/mosdns-x/pkg/upstream/dialer"
 	"github.com/pmkol/mosdns-x/pkg/utils"
 )
+
+func TestDoHMaxConns(t *testing.T) {
+	for limit, want := range map[int]int{0: 2, 1: 1, 5: 5} {
+		tr := newDoHTransport(&Opt{MaxConns: limit})
+		if tr.MaxConnsPerHost != want {
+			t.Fatalf("max_conns=%d: got %d, want %d", limit, tr.MaxConnsPerHost, want)
+		}
+	}
+}
+
+type testQUICSocket struct {
+	*dialer.PlainPacketConn
+	closed chan struct{}
+}
+
+func (c *testQUICSocket) DialContext(context.Context, string, string) (net.Conn, error) {
+	return c, nil
+}
+
+func (c *testQUICSocket) Close() error {
+	err := c.PlainPacketConn.Close()
+	close(c.closed)
+	return err
+}
+
+func TestQUICSocketClosed(t *testing.T) {
+	cert, err := utils.GenerateCertificate("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"doq"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	d, err := NewDialer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, proto := range []string{"doq", "h3"} {
+		t.Run(proto, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			addr := l.Addr().String()
+			c, err := d.DialContext(ctx, "udp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			socket := &testQUICSocket{c.(*dialer.PlainPacketConn), make(chan struct{})}
+			conn, err := dialQUIC(ctx, socket, addr, createTLSConfig(&Opt{Insecure: true}, proto, "test"), nil)
+			if proto == "doq" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if utils.ClosedChan(socket.closed) {
+					t.Fatal("UDP socket closed during handshake")
+				}
+				conn.CloseWithError(0, "")
+			} else if err == nil {
+				conn.CloseWithError(0, "")
+				t.Fatal("expected ALPN mismatch")
+			}
+			select {
+			case <-socket.closed:
+			case <-ctx.Done():
+				t.Fatal("UDP socket still open")
+			}
+		})
+	}
+}
 
 func newUDPTestServer(t testing.TB, handler dns.Handler) (addr string, shutdownFunc func()) {
 	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")

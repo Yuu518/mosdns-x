@@ -491,6 +491,9 @@ func (c *cache) storeResult(name string, qtype uint16, res, previous *lookupResu
 			return
 		}
 		c.putNeg(n)
+		if previous != nil {
+			c.discardRefresh(previous, n.ecsOK)
+		}
 		c.sets.DelIf(k, func(s *rrset) bool { return s.trust == trustAnswer && (n.ecsOK || !s.ecsOK) })
 		if n.rcode == dns.RcodeNameError {
 			c.negs.DelIf(k, func(old *negative) bool { return n.ecsOK || !old.ecsOK })
@@ -500,7 +503,7 @@ func (c *cache) storeResult(name string, qtype uint16, res, previous *lookupResu
 		return
 	}
 	for _, s := range res.sets {
-		if s.synth || s.scope != 0 {
+		if s.scope != 0 {
 			continue
 		}
 		if !now.Before(s.expire) {
@@ -509,9 +512,14 @@ func (c *cache) storeResult(name string, qtype uint16, res, previous *lookupResu
 			}
 			continue
 		}
-		c.putSet(s)
+		if !s.synth {
+			c.putSet(s)
+		}
 		if s.name != name {
 			continue
+		}
+		if previous != nil {
+			c.discardRefresh(previous, s.ecsOK)
 		}
 		conflicts := func(n *negative) bool { return s.ecsOK || !n.ecsOK }
 		c.negs.DelIf(nxKey(name), conflicts)

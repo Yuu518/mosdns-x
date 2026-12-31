@@ -113,3 +113,25 @@ func TestIPNetList_New_And_Contains(t *testing.T) {
 		})
 	}
 }
+
+func TestAddressFamilies(t *testing.T) {
+	l, err := BatchLoadProvider([]string{"::/0", "192.0.2.0/24", "::ffff:198.51.100.0/120"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		addr string
+		want bool
+	}{
+		{"2001:db8::1", true},
+		{"192.0.2.1", true},
+		{"::ffff:192.0.2.1", true},
+		{"198.51.100.1", true},
+		{"203.0.113.1", false},
+		{"::ffff:203.0.113.1", false},
+	} {
+		if got, err := l.Match(netip.MustParseAddr(tt.addr)); err != nil || got != tt.want {
+			t.Errorf("%s: got %v, %v, want %v", tt.addr, got, err, tt.want)
+		}
+	}
+}

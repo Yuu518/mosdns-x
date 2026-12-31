@@ -103,6 +103,10 @@ func (r *redirectPlugin) Exec(ctx context.Context, qCtx *query_context.Context, 
 
 	q.Question[0].Name = redirectTarget
 	err := executable_seq.ExecChainNode(ctx, qCtx, next)
+	q.Question[0].Name = orgQName
+	if current := qCtx.Q(); current != q {
+		current.Question[0].Name = orgQName
+	}
 	if r := qCtx.R(); r != nil {
 		// Restore original query name.
 		for i := range r.Question {

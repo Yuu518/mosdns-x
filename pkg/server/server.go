@@ -39,6 +39,45 @@ var (
 
 var nopLogger = zap.NewNop()
 
+type idleTimer struct {
+	mu      sync.Mutex
+	timer   *time.Timer
+	timeout time.Duration
+	active  int
+}
+
+func newIdleTimer(timeout time.Duration, expire func()) *idleTimer {
+	return &idleTimer{
+		timer:   time.AfterFunc(min(timeout, tcpFirstReadTimeout), expire),
+		timeout: timeout,
+	}
+}
+
+func (t *idleTimer) startQuery() {
+	t.mu.Lock()
+	if t.active == 0 && t.timer != nil {
+		t.timer.Stop()
+	}
+	t.active++
+	t.mu.Unlock()
+}
+
+func (t *idleTimer) finishQuery() {
+	t.mu.Lock()
+	t.active--
+	if t.active == 0 && t.timer != nil {
+		t.timer.Reset(t.timeout)
+	}
+	t.mu.Unlock()
+}
+
+func (t *idleTimer) stop() {
+	t.mu.Lock()
+	t.timer.Stop()
+	t.timer = nil
+	t.mu.Unlock()
+}
+
 type ServerOpts struct {
 	// Logger optionally specifies a logger for the server logging.
 	// A nil Logger will disable the logging.

@@ -63,13 +63,9 @@ func (s *Server) ServeQUIC(l *quic.EarlyListener) error {
 	}
 	defer s.trackCloser(l, false)
 
-	firstReadTimeout := tcpFirstReadTimeout
 	idleTimeout := s.opts.IdleTimeout
 	if idleTimeout == 0 {
 		idleTimeout = defaultQUICIdleTimeout
-	}
-	if idleTimeout < firstReadTimeout {
-		firstReadTimeout = idleTimeout
 	}
 
 	// handle listener
@@ -101,8 +97,8 @@ func (s *Server) ServeQUIC(l *quic.EarlyListener) error {
 			meta.SetServerName(c.ConnectionState().TLS.ServerName)
 			defer s.trackCloser(closer, false)
 
-			timeout := time.AfterFunc(firstReadTimeout, cancelConn)
-			defer timeout.Stop()
+			idle := newIdleTimer(idleTimeout, cancelConn)
+			defer idle.stop()
 			for {
 				stream, err := c.AcceptStream(quicConnCtx)
 				if err != nil {
@@ -112,13 +108,14 @@ func (s *Server) ServeQUIC(l *quic.EarlyListener) error {
 				// handle stream
 				go func() {
 					req, _, err := dnsutils.ReadMsgFromTCP(stream)
-					timeout.Reset(idleTimeout)
 					if err != nil {
 						stream.CancelRead(1)
 						stream.CancelWrite(1)
 						return
 					}
 
+					idle.startQuery()
+					defer idle.finishQuery()
 					defer stream.Close()
 					stream.CancelRead(0)
 
@@ -155,6 +152,7 @@ func (s *Server) ServeQUIC(l *quic.EarlyListener) error {
 					}
 					defer buf.Release()
 
+					stream.SetWriteDeadline(time.Now().Add(idleTimeout))
 					if _, err := dnsutils.WriteRawMsgToTCP(stream, b); err != nil {
 						if canceled() {
 							return

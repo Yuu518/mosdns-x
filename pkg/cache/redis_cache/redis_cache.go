@@ -158,6 +158,18 @@ func (r *RedisCache) Store(key string, v []byte, storedTime, expirationTime time
 	}
 }
 
+func (r *RedisCache) Delete(key string) {
+	if r.disabled() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), r.opts.ClientTimeout)
+	defer cancel()
+	if err := r.opts.Client.Del(ctx, key).Err(); err != nil {
+		r.opts.Logger.Warn("redis del", zap.Error(err))
+		r.disableClient()
+	}
+}
+
 type KV struct {
 	Key            string
 	V              []byte

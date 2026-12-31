@@ -109,7 +109,7 @@ func (s *SocksAddr) String() string {
 	if len(s.fqdn) > 0 {
 		return fmt.Sprintf("%s:%d", s.fqdn, s.port)
 	} else {
-		return fmt.Sprintf("%v:%d", s.addr, s.port)
+		return netip.AddrPortFrom(s.addr, s.port).String()
 	}
 }
 

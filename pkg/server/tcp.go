@@ -40,8 +40,9 @@ import (
 type TCPConn struct {
 	sync.Mutex
 	net.Conn
-	handler dns_handler.Handler
-	meta    *C.RequestMeta
+	handler      dns_handler.Handler
+	meta         *C.RequestMeta
+	writeTimeout time.Duration
 }
 
 func (c *TCPConn) ServeDNS(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
@@ -51,6 +52,9 @@ func (c *TCPConn) ServeDNS(ctx context.Context, req *dns.Msg) (*dns.Msg, error) 
 func (c *TCPConn) WriteRawMsg(b []byte) (int, error) {
 	c.Lock()
 	defer c.Unlock()
+	if c.writeTimeout > 0 {
+		c.SetWriteDeadline(time.Now().Add(c.writeTimeout))
+	}
 	return dnsutils.WriteRawMsgToTCP(c, b)
 }
 
@@ -126,7 +130,9 @@ func (s *Server) handleConnectionTcp(ctx context.Context, c *TCPConn) {
 	meta.SetProtocol(protocol)
 	c.meta = meta
 
-	c.SetReadDeadline(time.Now().Add(min(idleTimeout, tcpFirstReadTimeout)))
+	c.writeTimeout = idleTimeout
+	idle := newIdleTimer(idleTimeout, func() { c.Close() })
+	defer idle.stop()
 
 	for {
 		req, _, err := dnsutils.ReadMsgFromTCP(c)
@@ -134,9 +140,11 @@ func (s *Server) handleConnectionTcp(ctx context.Context, c *TCPConn) {
 			return // read err, close the connection
 		}
 
-		go s.handleQueryTcp(ctx, c, req)
-
-		c.SetReadDeadline(time.Now().Add(idleTimeout))
+		idle.startQuery()
+		go func() {
+			defer idle.finishQuery()
+			s.handleQueryTcp(ctx, c, req)
+		}()
 	}
 }
 

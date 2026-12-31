@@ -207,58 +207,38 @@ func NewUpstream(addr string, opt *Opt) (Upstream, error) {
 			KeepAlivePeriod:                idleConnTimeout / 2,
 		}
 		return mQUIC.NewQUICUpstream(dialAddr, func(ctx context.Context) (*mQUIC.Conn, error) {
-			c, err := d.DialContext(ctx, "udp", dialAddr)
+			conn, err := dialQUIC(ctx, d, dialAddr, tlsConfig, quicConfig)
 			if err != nil {
 				return nil, err
-			}
-			pc, isPC := c.(net.PacketConn)
-			if !isPC {
-				c.Close()
-				return nil, fmt.Errorf("not a net.PacketConn")
-			}
-			conn, err := quic.DialEarly(ctx, pc, c.RemoteAddr(), tlsConfig, quicConfig)
-			if err != nil {
-				c.Close()
-				return nil, fmt.Errorf("dial quic early conn failed: %v", err)
 			}
 			return mQUIC.NewConn(conn), nil
 		}), nil
 	case "http":
-		idleConnTimeout := time.Second * 30
-		if opt.IdleTimeout > 0 {
-			idleConnTimeout = opt.IdleTimeout
-		}
 		dialAddr := getDialAddrWithPort(addrURL.Host, opt.DialAddr, 80)
-		return doh.NewUpstream(addrURL, &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return d.DialContext(ctx, "tcp", dialAddr)
-			},
-			IdleConnTimeout: idleConnTimeout,
-		}), nil
-	case "https", "h2", "doh":
-		idleConnTimeout := time.Second * 30
-		if opt.IdleTimeout > 0 {
-			idleConnTimeout = opt.IdleTimeout
+		tr := newDoHTransport(opt)
+		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return d.DialContext(ctx, "tcp", dialAddr)
 		}
+		return doh.NewUpstream(addrURL, tr), nil
+	case "https", "h2", "doh":
 		addrURL.Scheme = "https"
 		dialAddr := getDialAddrWithPort(addrURL.Host, opt.DialAddr, 443)
 		tlsConfig := createETLSConfig(opt, "h2", addrURL.Hostname())
-		return doh.NewUpstream(addrURL, &http.Transport{
-			DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				conn, err := d.DialContext(ctx, "tcp", dialAddr)
-				if err != nil {
-					return nil, err
-				}
-				tlsConn := eTLS.Client(conn, tlsConfig)
-				if err := tlsConn.HandshakeContext(ctx); err != nil {
-					tlsConn.Close()
-					return nil, err
-				}
-				return tlsConn, nil
-			},
-			IdleConnTimeout:   idleConnTimeout,
-			ForceAttemptHTTP2: true,
-		}), nil
+		tr := newDoHTransport(opt)
+		tr.ForceAttemptHTTP2 = true
+		tr.DialTLSContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			conn, err := d.DialContext(ctx, "tcp", dialAddr)
+			if err != nil {
+				return nil, err
+			}
+			tlsConn := eTLS.Client(conn, tlsConfig)
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				tlsConn.Close()
+				return nil, err
+			}
+			return tlsConn, nil
+		}
+		return doh.NewUpstream(addrURL, tr), nil
 	case "h3", "doh3":
 		idleConnTimeout := time.Second * 30
 		if opt.IdleTimeout > 0 {
@@ -277,21 +257,44 @@ func NewUpstream(addr string, opt *Opt) (Upstream, error) {
 				KeepAlivePeriod:                idleConnTimeout / 2,
 			},
 			Dial: func(ctx context.Context, _ string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
-				c, err := d.DialContext(ctx, "udp", dialAddr)
-				if err != nil {
-					return nil, err
-				}
-				pc, isPC := c.(net.PacketConn)
-				if !isPC {
-					c.Close()
-					return nil, fmt.Errorf("not a net.PacketConn")
-				}
-				return quic.DialEarly(ctx, pc, c.RemoteAddr(), tlsCfg, cfg)
+				return dialQUIC(ctx, d, dialAddr, tlsCfg, cfg)
 			},
 		}), nil
 	default:
 		return nil, fmt.Errorf("unsupported protocol [%s]", addrURL.Scheme)
 	}
+}
+
+func newDoHTransport(opt *Opt) *http.Transport {
+	idleTimeout := 30 * time.Second
+	if opt.IdleTimeout > 0 {
+		idleTimeout = opt.IdleTimeout
+	}
+	maxConns := opt.MaxConns
+	utils.SetDefaultNum(&maxConns, 2)
+	return &http.Transport{
+		IdleConnTimeout: idleTimeout,
+		MaxConnsPerHost: maxConns,
+	}
+}
+
+func dialQUIC(ctx context.Context, d D.Dialer, addr string, tlsConfig *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+	c, err := d.DialContext(ctx, "udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	pc, ok := c.(net.PacketConn)
+	if !ok {
+		c.Close()
+		return nil, fmt.Errorf("not a net.PacketConn")
+	}
+	conn, err := quic.DialEarly(ctx, pc, c.RemoteAddr(), tlsConfig, cfg)
+	if err != nil {
+		c.Close()
+		return nil, fmt.Errorf("dial quic early conn failed: %w", err)
+	}
+	context.AfterFunc(conn.Context(), func() { c.Close() })
+	return conn, nil
 }
 
 func NewDialer(opt *Opt) (D.Dialer, error) {

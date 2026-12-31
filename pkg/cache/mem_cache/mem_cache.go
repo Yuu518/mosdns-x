@@ -111,6 +111,12 @@ func (c *MemCache) Store(key string, v []byte, storedTime, expirationTime time.T
 	return
 }
 
+func (c *MemCache) Delete(key string) {
+	if !c.isClosed() {
+		c.lru.Del(key)
+	}
+}
+
 func (c *MemCache) startCleaner(interval time.Duration) {
 	if interval <= 0 {
 		interval = defaultCleanerInterval

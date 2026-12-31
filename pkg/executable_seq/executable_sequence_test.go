@@ -44,6 +44,18 @@ func Test_ECS(t *testing.T) {
 		wantErr    error
 	}{
 		{
+			name: "nested sequence", yamlStr: `
+exec: [[exec, exec_err], exec]
+`,
+			wantErr: eErr,
+		},
+		{
+			name: "empty sequence", yamlStr: `
+exec: [exec, [], exec_err]
+`,
+			wantErr: eErr,
+		},
+		{
 			name: "test multiple if", yamlStr: `
 exec:
 - if: matched

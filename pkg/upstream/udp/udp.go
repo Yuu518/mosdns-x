@@ -238,10 +238,10 @@ func (u *Upstream) handleConnClosed(conn net.Conn, err error) {
 	}
 }
 
-func (u *Upstream) claimID(q *dns.Msg, conn net.Conn) (uint16, *pendingEntry, error) {
+func (u *Upstream) claimID(q *dns.Msg, conn net.Conn, deadline time.Time) (uint16, *pendingEntry, error) {
 	entry := &pendingEntry{
 		ch:       make(chan *dns.Msg, 2),
-		deadline: time.Now().Add(pendingTTL),
+		deadline: deadline,
 		conn:     conn,
 	}
 	if len(q.Question) > 0 {
@@ -318,23 +318,21 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, e
 		return nil, errors.New("udp connection closed")
 	}
 
-	id, entry, err := u.claimID(q, conn)
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(pendingTTL)
+	}
+	id, entry, err := u.claimID(q, conn, deadline)
 	if err != nil {
 		return nil, err
 	}
 
 	u.writeMu.Lock()
-	var dlSet bool
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetWriteDeadline(dl)
-		dlSet = true
-	}
+	_ = conn.SetWriteDeadline(deadline)
 	cq := *q
 	cq.Id = id
 	_, err = dnsutils.WriteMsgToUDP(conn, &cq)
-	if dlSet {
-		_ = conn.SetWriteDeadline(time.Time{})
-	}
+	_ = conn.SetWriteDeadline(time.Time{})
 	u.writeMu.Unlock()
 
 	if err != nil {
@@ -389,8 +387,9 @@ func (u *Upstream) pendingJanitor() {
 		u.pendingMu.Lock()
 		now := time.Now()
 		for id, entry := range u.pending {
-			if now.After(entry.deadline) {
+			if !now.Before(entry.deadline) {
 				delete(u.pending, id)
+				entry.err = context.DeadlineExceeded
 				select {
 				case entry.ch <- nil:
 				default:

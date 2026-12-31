@@ -213,18 +213,74 @@ func TestNegativeZeroTTLRefresh(t *testing.T) {
 	}
 }
 
+func TestPrefetchReplacesAlias(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver(func(o *Opts) { o.Prefetch = true })
+	const name = "www.insecure.com."
+	z := e.zones["insecure.com."]
+	q := query(name, dns.TypeA, false)
+	resolve(t, r, q)
+	z.Remove(name, dns.TypeA)
+	z.AddText(name + " 300 CNAME ns.insecure.com.\n")
+	e.clock.Advance(280 * time.Second)
+	resolve(t, r, q)
+	waitFor(t, "alias refresh", func() bool { return r.Stats().Prefetches == 1 && prefetchIdle(r) })
+	if resp := resolve(t, r, q); !hasType(resp.Answer, dns.TypeCNAME) || !hasType(resp.Answer, dns.TypeA) {
+		t.Fatalf("stale address: %v", resp)
+	}
+	z.Remove(name, dns.TypeCNAME)
+	z.AddText(name + " 300 A 192.0.2.31\n")
+	e.clock.Advance(280 * time.Second)
+	resolve(t, r, q)
+	waitFor(t, "address refresh", func() bool { return r.Stats().Prefetches == 2 && prefetchIdle(r) })
+	if resp := resolve(t, r, q); len(resp.Answer) != 1 || resp.Answer[0].(*dns.A).A.String() != "192.0.2.31" {
+		t.Fatalf("address not refreshed: %v", resp)
+	}
+	if resp := resolve(t, r, query(name, dns.TypeCNAME, false)); resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 0 {
+		t.Fatalf("stale alias: %v", resp)
+	}
+}
+
+func TestPrefetchReplacesAddressWithDNAME(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver(func(o *Opts) { o.Prefetch = true })
+	const name = "www.dn.insecure.com."
+	z := e.zones["insecure.com."]
+	z.AddText(name + " 300 A 192.0.2.31\n")
+	q := query(name, dns.TypeA, false)
+	resolve(t, r, q)
+	z.Remove(name, dns.TypeA)
+	z.AddText("dn.insecure.com. 300 DNAME example.org.\n")
+	e.clock.Advance(280 * time.Second)
+	resolve(t, r, q)
+	waitFor(t, "dname refresh", func() bool { return r.Stats().Prefetches == 1 && prefetchIdle(r) })
+	if resp := resolve(t, r, q); !hasType(resp.Answer, dns.TypeDNAME) || !hasType(resp.Answer, dns.TypeCNAME) {
+		t.Fatalf("stale address: %v", resp)
+	}
+}
+
 func TestZeroTTLRefreshDropsDenialProof(t *testing.T) {
+	checkRefreshDropsDenialProof(t, "0")
+}
+
+func TestShortTTLRefreshDropsDenialProof(t *testing.T) {
+	checkRefreshDropsDenialProof(t, "5")
+}
+
+func checkRefreshDropsDenialProof(t *testing.T, ttl string) {
+	t.Helper()
 	e := newTestEnv(t)
 	r := e.resolver(func(o *Opts) { o.Prefetch = true })
 	const name = "mail.example.com."
 	q := query(name, dns.TypeA, true)
 	expectSecureNegative(t, resolve(t, r, q), dns.RcodeNameError)
 	z := e.zones["example.com."]
-	z.AddText(name + " 0 A 192.0.2.99\n")
+	z.AddText(name + " " + ttl + " A 192.0.2.99\n")
 	z.Resign()
 	e.clock.Advance(280 * time.Second)
 	resolve(t, r, q)
 	waitFor(t, "refresh", func() bool { return r.Stats().Prefetches == 1 && prefetchIdle(r) })
+	e.clock.Advance(6 * time.Second)
 	if r.synthNegative(name, dns.TypeA) != nil {
 		t.Fatal("stale denial proof still usable")
 	}

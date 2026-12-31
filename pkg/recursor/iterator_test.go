@@ -129,6 +129,32 @@ func TestDNAME(t *testing.T) {
 	if !resp.AuthenticatedData {
 		t.Fatal("expected AD through a signed dname")
 	}
+	resp = resolve(t, r, query("www.dn.example.com.", dns.TypeCNAME, true))
+	cnames := answerOf(resp, dns.TypeCNAME)
+	if !resp.AuthenticatedData || !hasType(resp.Answer, dns.TypeDNAME) || len(cnames) != 1 ||
+		cnames[0].(*dns.CNAME).Target != "www.example.org." || hasType(resp.Answer, dns.TypeA) {
+		t.Fatalf("unexpected direct cname answer: %v", resp)
+	}
+}
+
+func TestWildcardProofExpiry(t *testing.T) {
+	e := newTestEnv(t)
+	z := e.zones["example.com."]
+	z.SOA().Minttl = 30
+	z.Resign()
+	r := e.resolver()
+	q := query("x.wild.example.com.", dns.TypeA, true)
+	resp := resolve(t, r, q)
+	if as := answerOf(resp, dns.TypeA); !resp.AuthenticatedData || len(as) != 1 || as[0].Header().Ttl != 30 {
+		t.Fatalf("wildcard ttl outlives its proof: %v", resp)
+	}
+	z.AddText("x.wild.example.com. 300 A 192.0.2.99\n")
+	z.Resign()
+	e.clock.Advance(31 * time.Second)
+	resp = resolve(t, r, q)
+	if as := answerOf(resp, dns.TypeA); !resp.AuthenticatedData || len(as) != 1 || as[0].(*dns.A).A.String() != "192.0.2.99" {
+		t.Fatalf("stale wildcard answer: %v", resp)
+	}
 }
 
 func TestNXDomainAndNoData(t *testing.T) {
