@@ -151,7 +151,6 @@ func (l *localRoot) loadPersisted() error {
 	}
 	l.mu.Lock()
 	l.data = z
-	l.lastMod = st.ModTime().UTC().Format(http.TimeFormat)
 	l.mu.Unlock()
 	l.r.logger.Info("local root zone loaded", zap.String("file", l.file), zap.Uint32("serial", z.serial), zap.Int("records", z.count))
 	return nil
@@ -181,7 +180,11 @@ func (l *localRoot) refresh() {
 	}
 	l.mu.Lock()
 	old := l.data
-	if old != nil && !serialNewer(z.serial, old.serial) {
+	newer := old == nil || serialNewer(z.serial, old.serial)
+	if l.isURL && !mod.IsZero() && (newer || z.serial == old.serial) {
+		l.lastMod = mod.UTC().Format(http.TimeFormat)
+	}
+	if !newer {
 		l.mu.Unlock()
 		if z.serial != old.serial {
 			l.r.logger.Warn("rejected root zone with older serial", zap.Uint32("serial", z.serial), zap.Uint32("current", old.serial))
@@ -190,11 +193,7 @@ func (l *localRoot) refresh() {
 		return
 	}
 	l.data = z
-	if l.isURL {
-		if !mod.IsZero() {
-			l.lastMod = mod.UTC().Format(http.TimeFormat)
-		}
-	} else {
+	if !l.isURL {
 		l.srcMod = mod
 	}
 	l.mu.Unlock()

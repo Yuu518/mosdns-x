@@ -1,6 +1,7 @@
 package recursor
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -17,6 +18,8 @@ type cacheMemory struct {
 	mu        sync.Mutex
 	next      int
 	tables    []func(int) bool
+	indexMu   sync.Mutex
+	byName    map[string][]uint16
 }
 
 func (m *cacheMemory) trim() {
@@ -36,6 +39,30 @@ func (m *cacheMemory) trim() {
 			misses++
 		}
 	}
+}
+
+func (m *cacheMemory) trackType(name string, typ uint16, delta int32) int {
+	m.indexMu.Lock()
+	defer m.indexMu.Unlock()
+	types := m.byName[name]
+	if delta > 0 {
+		m.byName[name] = append(types, typ)
+	} else if len(types) == 1 {
+		delete(m.byName, name)
+	} else {
+		i := slices.Index(types, typ)
+		m.byName[name] = slices.Delete(types, i, i+1)
+	}
+	if len(types) == 0 || delta < 0 && len(types) == 1 {
+		return int(unsafe.Sizeof(name) + unsafe.Sizeof(types) + unsafe.Sizeof(typ))
+	}
+	return int(unsafe.Sizeof(typ))
+}
+
+func (m *cacheMemory) typesFor(name string) []uint16 {
+	m.indexMu.Lock()
+	defer m.indexMu.Unlock()
+	return slices.Clone(m.byName[name])
 }
 
 type cacheTable[V comparable] struct {
@@ -88,8 +115,14 @@ func (t *cacheTable[V]) cost(key string, v V, delta int32) int64 {
 	var data int64
 	switch x := any(v).(type) {
 	case *rrset:
+		if x.trust == trustAnswer {
+			size += t.mem.trackType(x.name, x.rtype, delta)
+		}
 		data = x.adjust(delta)
 	case *negative:
+		if x.rcode != dns.RcodeNameError {
+			size += t.mem.trackType(x.name, x.qtype, delta)
+		}
 		size += int(unsafe.Sizeof(*x)) + len(x.name) + len(x.zone) + cap(x.proof)*8
 		data = x.soa.adjust(delta)
 		for _, p := range x.proof {

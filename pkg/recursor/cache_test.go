@@ -243,6 +243,24 @@ func TestAnswerPreservedOverGlue(t *testing.T) {
 	}
 }
 
+func TestCNAMEReplacesOtherTypes(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver()
+	const name = "www.insecure.com."
+	z := e.zones["insecure.com."]
+	resolve(t, r, query(name, dns.TypeA, false))
+	resolve(t, r, query(name, dns.TypeAAAA, false))
+	z.Remove(name, dns.TypeA)
+	z.AddText(name + " 300 CNAME www.example.com.\n")
+	resolve(t, r, query(name, dns.TypeCNAME, false))
+	for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		resp := resolve(t, r, query(name, qt, false))
+		if !hasType(resp.Answer, dns.TypeCNAME) || !hasType(resp.Answer, qt) {
+			t.Errorf("stale %s after alias change: %v", dns.TypeToString[qt], resp)
+		}
+	}
+}
+
 func TestTransientFailureCache(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newTestEnv(t)

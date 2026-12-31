@@ -77,7 +77,7 @@ func (r *Resolver) resolveChain(ctx context.Context, st *reqState, name string, 
 		final := false
 		for _, s := range res.sets {
 			switch {
-			case s.rtype == qtype:
+			case s.rtype == qtype && s.name == cur:
 				final = true
 			case s.rtype == dns.TypeCNAME:
 				next = dns.CanonicalName(s.rrs[0].(*dns.CNAME).Target)
@@ -1052,6 +1052,9 @@ func (r *Resolver) exchangeOnce(ctx context.Context, addr netip.Addr, zone strin
 			r.encryptedCounters(p).queries.Add(1)
 			resp, err = r.timedExchange(ctx, addr, zone, q, p, choice.timeout)
 			if err == nil && !resp.Truncated {
+				if resp.Rcode == dns.RcodeRefused {
+					continue
+				}
 				return resp, nil
 			}
 			if ctx.Err() != nil {

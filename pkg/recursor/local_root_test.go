@@ -197,7 +197,14 @@ func TestLocalRootAutoRefresh(t *testing.T) {
 	v1 := e.rootZoneText(2024010101)
 	v2 := e.rootZoneText(2024010102)
 	rs := newRootServer(t, v1)
-	r := e.localRootResolver(rs, func(o *Opts) { o.localRootInterval = 20 * time.Millisecond })
+	file := filepath.Join(t.TempDir(), "root.zone")
+	if err := os.WriteFile(file, []byte(v1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := e.localRootResolver(rs, func(o *Opts) {
+		o.LocalRootFile = file
+		o.localRootInterval = 20 * time.Millisecond
+	})
 	waitFor(t, "first load", func() bool { return r.local.serial() == 2024010101 })
 
 	waitFor(t, "conditional requests", func() bool { return rs.hits.Load() >= 3 })
@@ -261,6 +268,24 @@ func TestLocalRootPersistence(t *testing.T) {
 	waitFor(t, "load with unwritable file", r4.local.active)
 	if _, err := os.Stat(bad); err == nil {
 		t.Fatal("file unexpectedly written")
+	}
+}
+
+func TestLocalRootRefreshAfterRestart(t *testing.T) {
+	e := newTestEnv(t)
+	rs := newRootServer(t, e.rootZoneText(2024010101))
+	file := filepath.Join(t.TempDir(), "root.zone")
+	persist := func(o *Opts) { o.LocalRootFile = file }
+	r := e.localRootResolver(rs, persist)
+	waitFor(t, "initial download", r.local.active)
+	r.Close()
+
+	rs.set(e.rootZoneText(2024010102), http.StatusOK)
+	r = e.localRootResolver(rs, persist)
+	waitFor(t, "new serial after restart", func() bool { return r.local.serial() == 2024010102 })
+	r.local.refresh()
+	if n := rs.ok.Load(); n != 2 {
+		t.Fatalf("expected two downloads, got %d", n)
 	}
 }
 

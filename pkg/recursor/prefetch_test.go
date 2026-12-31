@@ -182,6 +182,28 @@ func TestZeroTTLRefresh(t *testing.T) {
 	}
 }
 
+func TestPrefetchZeroTTLWildcardProof(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver(func(o *Opts) { o.Prefetch = true })
+	const name = "x.wild.example.com."
+	z := e.zones["example.com."]
+	z.AddText(name + " 300 A 192.0.2.99\n")
+	z.Resign()
+	q := query(name, dns.TypeA, true)
+	resolve(t, r, q)
+	z.Remove(name, dns.TypeA)
+	z.SOA().Minttl = 0
+	z.Resign()
+	e.clock.Advance(280 * time.Second)
+	resolve(t, r, q)
+	waitFor(t, "refresh", func() bool { return r.Stats().Prefetches == 1 && prefetchIdle(r) })
+	resp := resolve(t, r, q)
+	as := answerOf(resp, dns.TypeA)
+	if !resp.AuthenticatedData || len(as) != 1 || as[0].(*dns.A).A.String() != "192.0.2.9" || as[0].Header().Ttl != 0 {
+		t.Fatalf("expected uncached wildcard answer: %v", resp)
+	}
+}
+
 func TestNegativeZeroTTLRefresh(t *testing.T) {
 	e := newTestEnv(t)
 	r := e.resolver(func(o *Opts) { o.Prefetch = true })
@@ -241,6 +263,43 @@ func TestPrefetchReplacesAlias(t *testing.T) {
 	}
 }
 
+func TestPrefetchInvalidatesOtherTypes(t *testing.T) {
+	for _, alias := range []bool{true, false} {
+		e := newTestEnv(t)
+		r := e.resolver(func(o *Opts) { o.Prefetch = true })
+		const name = "www.insecure.com."
+		z := e.zones["insecure.com."]
+		z.AddText(name + " 3600 AAAA 2001:db8::50\n" + name + " 3600 TXT old\n")
+		q := query(name, dns.TypeA, false)
+		resolve(t, r, q)
+		for _, qt := range []uint16{dns.TypeAAAA, dns.TypeTXT} {
+			resolve(t, r, query(name, qt, false))
+			z.Remove(name, qt)
+		}
+		z.Remove(name, dns.TypeA)
+		if alias {
+			z.AddText(name + " 300 CNAME www.example.com.\n")
+		} else {
+			z.SOA().Minttl = 5
+		}
+		e.clock.Advance(280 * time.Second)
+		resolve(t, r, q)
+		waitFor(t, "refresh", func() bool { return r.Stats().Prefetches == 1 && prefetchIdle(r) })
+		if !alias {
+			if resp := resolve(t, r, q); resp.Rcode != dns.RcodeNameError {
+				t.Fatal(resp)
+			}
+			e.clock.Advance(6 * time.Second)
+		}
+		for _, qt := range []uint16{dns.TypeAAAA, dns.TypeTXT} {
+			resp := resolve(t, r, query(name, qt, false))
+			if alias && !hasType(resp.Answer, dns.TypeCNAME) || !alias && resp.Rcode != dns.RcodeNameError {
+				t.Errorf("stale %s after refresh: %v", dns.TypeToString[qt], resp)
+			}
+		}
+	}
+}
+
 func TestPrefetchReplacesAddressWithDNAME(t *testing.T) {
 	e := newTestEnv(t)
 	r := e.resolver(func(o *Opts) { o.Prefetch = true })
@@ -256,6 +315,28 @@ func TestPrefetchReplacesAddressWithDNAME(t *testing.T) {
 	waitFor(t, "dname refresh", func() bool { return r.Stats().Prefetches == 1 && prefetchIdle(r) })
 	if resp := resolve(t, r, q); !hasType(resp.Answer, dns.TypeDNAME) || !hasType(resp.Answer, dns.TypeCNAME) {
 		t.Fatalf("stale address: %v", resp)
+	}
+}
+
+func TestPrefetchDropsReusedDenialProof(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver(func(o *Opts) { o.Prefetch = true })
+	const name = "other.example.com."
+	q := query(name, dns.TypeAAAA, true)
+	expectSecureNegative(t, resolve(t, r, q), dns.RcodeSuccess)
+	expectSecureNegative(t, resolve(t, r, query("p.example.com.", dns.TypeA, true)), dns.RcodeNameError)
+	z := e.zones["example.com."]
+	z.AddText(name + " 5 AAAA 2001:db8::5\n")
+	z.Resign()
+	e.clock.Advance(280 * time.Second)
+	resolve(t, r, q)
+	waitFor(t, "refresh", func() bool { return r.Stats().Prefetches == 1 && prefetchIdle(r) })
+	for range 2 {
+		resp := resolve(t, r, q)
+		if !resp.AuthenticatedData || !hasType(resp.Answer, dns.TypeAAAA) {
+			t.Fatalf("stale denial after refresh: %v", resp)
+		}
+		e.clock.Advance(6 * time.Second)
 	}
 }
 

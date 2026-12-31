@@ -137,6 +137,23 @@ func TestDNAME(t *testing.T) {
 	}
 }
 
+func TestDNAMEQueryFollowsRedirect(t *testing.T) {
+	e := newTestEnv(t)
+	r := e.resolver()
+	resp := resolve(t, r, query("dn.example.com.", dns.TypeDNAME, true))
+	ds := answerOf(resp, dns.TypeDNAME)
+	if resp.Rcode != dns.RcodeSuccess || !resp.AuthenticatedData || len(ds) != 1 ||
+		ds[0].(*dns.DNAME).Target != "example.org." || hasType(resp.Answer, dns.TypeCNAME) {
+		t.Fatalf("unexpected direct dname answer: %v", resp)
+	}
+	resp = resolve(t, r, query("missing.dn.example.com.", dns.TypeDNAME, true))
+	cnames := answerOf(resp, dns.TypeCNAME)
+	if resp.Rcode != dns.RcodeNameError || !resp.AuthenticatedData || !hasType(resp.Answer, dns.TypeDNAME) ||
+		len(cnames) != 1 || cnames[0].(*dns.CNAME).Target != "missing.example.org." || !hasType(resp.Ns, dns.TypeSOA) {
+		t.Fatalf("expected nxdomain for the dname target: %v", resp)
+	}
+}
+
 func TestWildcardProofExpiry(t *testing.T) {
 	e := newTestEnv(t)
 	z := e.zones["example.com."]

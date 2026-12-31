@@ -191,6 +191,7 @@ func newCache(size int, now func() time.Time) *cache {
 		negPer = 16
 	}
 	c := &cache{now: now, seed: maphash.MakeSeed()}
+	c.mem.byName = make(map[string][]uint16)
 	c.sets = newTable[*rrset](&c.mem, per)
 	c.parent = newTable[*rrset](&c.mem, negPer)
 	c.negs = newTable[*negative](&c.mem, negPer)
@@ -429,28 +430,38 @@ func (c *cache) getSetByKey(k string, minTrust trustLevel) *rrset {
 	return s
 }
 
-func (c *cache) discardRefresh(previous *lookupResult, ecsOK bool) {
-	if n := previous.neg; n != nil {
-		if !ecsOK && n.ecsOK {
-			return
-		}
-		c.delNeg(n)
-		if len(n.proof) > 0 {
-			if z, ok := c.nsecs.Get(n.zone); ok {
-				z.mu.Lock()
-				for _, p := range n.proof {
-					if i := z.search(p.name); i >= 0 && z.entries[i].set == p {
-						z.replaceSet(&z.entries[i].set, nil)
-					}
-				}
-				z.mu.Unlock()
-			}
-		}
+func (c *cache) discardAnswer(key string, ecsOK bool) {
+	c.sets.DelIf(key, func(s *rrset) bool { return s.trust == trustAnswer && (ecsOK || !s.ecsOK) })
+}
+
+func (c *cache) discardNegative(key string, ecsOK bool) {
+	n, ok := c.negs.Get(key)
+	if !ok || !ecsOK && n.ecsOK {
 		return
 	}
-	s := previous.sets[0]
-	if ecsOK || !s.ecsOK {
-		delEntry(c.sets, setKey(s.name, s.rtype), s)
+	c.delNeg(n)
+	if len(n.proof) == 0 {
+		return
+	}
+	z, ok := c.nsecs.Get(n.zone)
+	if !ok {
+		return
+	}
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	for _, p := range n.proof {
+		i := z.search(p.name)
+		if i >= 0 && z.entries[i].set != nil && slices.EqualFunc(z.entries[i].set.rrs, p.rrs, dns.IsDuplicate) {
+			z.replaceSet(&z.entries[i].set, nil)
+		}
+	}
+}
+
+func (c *cache) discardTypes(name string, ecsOK bool) {
+	for _, typ := range c.mem.typesFor(name) {
+		k := setKey(name, typ)
+		c.discardAnswer(k, ecsOK)
+		c.discardNegative(k, ecsOK)
 	}
 }
 
@@ -481,24 +492,17 @@ func (c *cache) storeResult(name string, qtype uint16, res, previous *lookupResu
 		if n.scope != 0 || n.soa == nil {
 			return
 		}
-		if !now.Before(n.expire) {
-			if previous != nil {
-				soa := n.soa.rrs[0].(*dns.SOA)
-				if soa.Minttl == 0 || n.soa.minTTL() == 0 {
-					c.discardRefresh(previous, n.ecsOK)
-				}
-			}
-			return
-		}
-		c.putNeg(n)
-		if previous != nil {
-			c.discardRefresh(previous, n.ecsOK)
-		}
-		c.sets.DelIf(k, func(s *rrset) bool { return s.trust == trustAnswer && (n.ecsOK || !s.ecsOK) })
 		if n.rcode == dns.RcodeNameError {
-			c.negs.DelIf(k, func(old *negative) bool { return n.ecsOK || !old.ecsOK })
+			c.discardTypes(name, n.ecsOK)
 		} else {
-			c.negs.DelIf(nxKey(name), func(old *negative) bool { return n.ecsOK || !old.ecsOK })
+			c.discardAnswer(k, n.ecsOK)
+			c.discardAnswer(setKey(name, dns.TypeCNAME), n.ecsOK)
+			c.discardNegative(nxKey(name), n.ecsOK)
+		}
+		if now.Before(n.expire) {
+			c.putNeg(n)
+		} else {
+			c.discardNegative(n.cacheKey(), n.ecsOK)
 		}
 		return
 	}
@@ -506,26 +510,21 @@ func (c *cache) storeResult(name string, qtype uint16, res, previous *lookupResu
 		if s.scope != 0 {
 			continue
 		}
-		if !now.Before(s.expire) {
-			if previous != nil && s.name == name && s.minTTL() == 0 {
-				c.discardRefresh(previous, s.ecsOK)
+		cacheable := !s.synth && now.Before(s.expire)
+		if s.name == name {
+			c.discardNegative(nxKey(name), s.ecsOK)
+			if s.rtype == dns.TypeCNAME {
+				c.discardTypes(name, s.ecsOK)
+			} else {
+				c.discardNegative(k, s.ecsOK)
+				c.discardAnswer(setKey(name, dns.TypeCNAME), s.ecsOK)
+				if !cacheable {
+					c.discardAnswer(k, s.ecsOK)
+				}
 			}
-			continue
 		}
-		if !s.synth {
+		if cacheable {
 			c.putSet(s)
-		}
-		if s.name != name {
-			continue
-		}
-		if previous != nil {
-			c.discardRefresh(previous, s.ecsOK)
-		}
-		conflicts := func(n *negative) bool { return s.ecsOK || !n.ecsOK }
-		c.negs.DelIf(nxKey(name), conflicts)
-		c.negs.DelIf(k, conflicts)
-		if s.rtype != qtype {
-			c.negs.DelIf(setKey(name, s.rtype), conflicts)
 		}
 	}
 }

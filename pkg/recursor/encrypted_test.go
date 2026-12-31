@@ -74,6 +74,50 @@ func checkEncryptedFailover(t *testing.T) {
 	}
 }
 
+type encryptedZoneRefusal struct {
+	*fakeNet
+}
+
+func (n encryptedZoneRefusal) exchange(ctx context.Context, addr netip.Addr, q *dns.Msg, p proto) (*dns.Msg, error) {
+	m, err := n.fakeNet.exchange(ctx, addr, q, p)
+	if err == nil && (p == protoDoQ || p == protoDoT) && dns.IsSubDomain("noglue.com.", q.Question[0].Name) {
+		return new(dns.Msg).SetRcode(q, dns.RcodeRefused), nil
+	}
+	return m, err
+}
+
+func TestEncryptedZoneRefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		s := e.net.server(addrExampleOrg)
+		s.dot, s.doq = true, true
+		e.zones["noglue.com."].AddText("other.noglue.com. 300 A 192.0.2.41\n")
+		r := e.resolver(encryptedOn, func(o *Opts) { o.exchanger = encryptedZoneRefusal{e.net} })
+		resolve(t, r, query("www.example.org.", dns.TypeA, true))
+		synctest.Wait()
+		a := netip.MustParseAddr(addrExampleOrg)
+		for _, name := range []string{"www.noglue.com.", "other.noglue.com."} {
+			e.net.reset()
+			resp := resolve(t, r, query(name, dns.TypeA, true))
+			if !hasType(resp.Answer, dns.TypeA) {
+				t.Fatalf("unexpected answer: %v", resp)
+			}
+			var got []proto
+			for _, q := range e.net.queries() {
+				if q.addr == a && q.name == name {
+					got = append(got, q.proto)
+				}
+			}
+			if !slices.Equal(got, []proto{protoDoQ, protoDoT, protoUDP}) {
+				t.Fatalf("unexpected fallback order: %v", got)
+			}
+		}
+		if r.infra.status(a, protoDoQ) != encryptedOK || r.infra.status(a, protoDoT) != encryptedOK {
+			t.Fatal("zone refusal disabled encryption for the entire server")
+		}
+	})
+}
+
 func TestEncryptedSelection(t *testing.T) {
 	e := newTestEnv(t)
 	r := e.resolver(dotOn)
